@@ -8,7 +8,9 @@
 
 1. **下载文件**　打开 [Releases](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.1)，下载 `BuddyBench-0.5.1.dmg`（推荐）。打开磁盘映像，把 `BuddyBench.app` 拖进「应用程序」。`BuddyBench-Mac-0.5.1.zip` 内容相同，按需选用；其余 `.txt`、`.md`、`.html` 是说明和样例，不用安装。
 2. **信任应用**　首次打开若提示无法验证开发者或已损坏，打开「系统设置 → 隐私与安全性」，在「安全性」下方点「仍要打开」，按提示输入密码。若没有出现「仍要打开」，在终端执行 `xattr -dr com.apple.quarantine /Applications/BuddyBench.app` 后再打开。本包为临时签名的预览版，尚未完成 Apple 开发者签名和公证。
-3. **启用辅助功能**　打开「系统设置 → 隐私与安全性 → 辅助功能」，点加号添加 `/Applications/BuddyBench.app` 并打开开关。回到 BuddyBench 点「重新检查」，连接页显示「已就绪」后即可自动发题。
+3. **启用辅助功能**　先退出 BuddyBench。打开「系统设置 → 隐私与安全性 → 辅助功能」，点加号添加 `/Applications/BuddyBench.app` 并打开开关，再重新打开 BuddyBench。连接页显示「已就绪」后即可自动发题。
+
+   如果列表里已有 BuddyBench 且开关是开的，应用里仍显示未就绪：该条目多半属于旧版本或磁盘映像里的同名副本（预览版使用临时签名，每个构建都会被系统当成不同应用）。在辅助功能列表中选中所有 BuddyBench 条目，点减号删除，再重新添加 `/Applications/BuddyBench.app`；也可在终端执行 `tccutil reset Accessibility local.buddybench.mac` 后重试。建议先推出旧版磁盘映像，避免选到副本。
 
 ## v0.5.1 · 2026-12-25 · 仅保留自动发题
 
