@@ -1,6 +1,6 @@
 # BuddyBench 0.5.0 · Mac 并行评测版
 
-[快速开始](快速开始.txt) · [评测样表](评测样表.csv) · [HTML 报告样例](docs/报告样例-0.5.0.html) · [产品需求](docs/PRD.md)
+[下载 0.5.0](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.0) · [快速开始](快速开始.txt) · [评测样表](评测样表.csv) · [HTML 报告样例](docs/报告样例-0.5.0.html) · [产品需求](docs/PRD.md)
 
 用个人已登录的 WorkBuddy 运行一批单轮任务，逐题查看回答、模型请求、工具调用、技能与耗时。运行时使用系统自带的 AppKit、WebKit、辅助功能、SQLite 及解压工具。普通用户只需要 Mac 应用和自己的 WorkBuddy。工具没有远程执行服务，也不会获取登录凭据。
 
@@ -50,7 +50,7 @@
 
 ## 开发与复现
 
-在有 Xcode 和 macOS SDK 的开发用 Mac 上运行以下命令。构建目标目录须为空或不存在。打包脚本生成 Apple 芯片与 Intel 通用应用，默认使用临时签名。面向其他 Mac 的正常网络分发还需有效的 Developer ID 签名和公证。
+在有 Xcode 和 macOS SDK 的开发用 Mac 上运行以下命令。构建目标目录须为空或不存在。打包脚本生成 Apple 芯片与 Intel 通用应用，默认使用临时签名。面向其他 Mac 的正常网络分发还需有效的 Developer ID 签名和公证。界面测试需要 Python Playwright 与 Chromium：`python3 -m pip install playwright && python3 -m playwright install chromium`。
 
 ```sh
 bash build.sh dist
