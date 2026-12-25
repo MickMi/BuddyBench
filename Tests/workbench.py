@@ -19,6 +19,7 @@ window.webkit={messageHandlers:{bench:{postMessage:async m=>{
  switch(m.op){
  case 'env':return {installed:s.running,running:s.running,version:'5.14.0',ax:s.ax,sample:'请只回复「连接成功」，不要调用工具或访问任何文件。'};
  case 'previewTarget':return {id:'preview',...s.environment};
+ case 'resetAccess':if(s.resetFail)throw Error('重置失败');return true;
  case 'list':return [...saved.values()].map(t=>({name:t.name,id:t.id,time:t.createdAt})).reverse();
  case 'save':if(s.breakSave&&m.run.tasks.some(t=>t.state==='sending'))throw Error('磁盘写入失败');saved.set(m.run.id,structuredClone(m.run));return true;
  case 'load':return structuredClone(saved.get(m.id));
@@ -130,7 +131,7 @@ with sync_playwright() as playwright:
     assert '已选 7 项指标' in p.locator('.panel').inner_text() and p.locator('.exportList .picker').count()==3
     click('json')
     report=json.loads(p.evaluate("stub.seen.filter(m=>m.op==='export').at(-1).text"))
-    assert report['version']=='0.5.1' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
+    assert report['version']=='0.5.2' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
     assert report['tasks'][0]['totalMs']==24600 and report['tasks'][2]['state']=='需修正'
     result=report['tasks'][0]
     assert result['session']==p.evaluate('run.tasks[0].session')
@@ -194,20 +195,29 @@ with sync_playwright() as playwright:
     assert '旧回答' in p.locator('.answer').inner_text() and p.locator('input[name=verdict]:checked').input_value()==''
     print('metric presets, minimum-one guard, pre-launch persistence and legacy batch defaults OK')
     p=load();p.evaluate("stub.ax=false;refreshEnv()")
+    p.wait_for_function("()=>document.querySelector('.setup [data-do=resetAX]')")
     assert p.locator('[data-do=sample]').is_disabled() and '自动发题前需要先启用辅助功能' in p.locator('.setup').inner_text()
     click('import');p.wait_for_selector('#agree')
     assert not p.locator('#manual').count()
     assert '辅助功能未就绪' in p.locator('#access').inner_text()
     p.locator('#agree').check()
     assert p.locator('[data-do=launch]').is_disabled()
+    assert p.locator('#needAccess [data-do=resetAX]').count()==1
+    p.evaluate("stub.resetFail=true");click('resetAX')
+    wait("document.querySelector('#toast').innerText.includes('未能重置辅助功能授权')")
+    assert '已清除' not in p.locator('#needAccess').inner_text()
+    p.evaluate("stub.resetFail=false");click('resetAX')
+    wait("document.querySelector('#needAccess').innerText.includes('已清除旧的辅助功能授权')")
+    assert p.evaluate("stub.seen.filter(m=>m.op==='resetAccess').length")==2
+    assert p.locator('[data-do=launch]').is_disabled()
     p.evaluate("stub.ax=true")
     click('refresh')
     wait("!document.querySelector('[data-do=launch]').disabled")
-    assert '辅助功能已就绪' in p.locator('#access').inner_text()
+    assert '辅助功能已就绪' in p.locator('#access').inner_text() and '已清除' not in p.locator('#needAccess').inner_text()
     click('launch')
     wait("!queue&&run.tasks[0].state==='done'")
     assert p.evaluate(count)==1
-    print('accessibility required for auto start, no manual fallback OK')
+    print('accessibility required, reset authorization path and no manual fallback OK')
     p=load();p.evaluate("stub.problem='发送状态不明，请勿重复发送。'");setup()
     wait("run.tasks[0].state==='uncertain'")
     assert not p.locator('[data-do=copyQ]').count()

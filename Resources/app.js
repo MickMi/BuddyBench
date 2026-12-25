@@ -13,9 +13,9 @@ const uuid=()=>crypto.randomUUID?crypto.randomUUID():'xxxxxxxx-xxxx-4xxx-yxxx-xx
 const sec=n=>Number.isFinite(n)&&n>=0?(n>0&&n<100?'<0.1':(n/1000).toFixed(1))+' 秒':'未取得';
 const when=n=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'时间未知';
 let env={}, run=null, page='setup', selected=0, tab=0, search='', filter='', runs=[], preview=null, view='detail';
-let firstBinding=null, previewTarget={}, checkingTarget=false;
+let firstBinding=null, previewTarget={}, checkingTarget=false, resetNotice='';
 let connectedThisLaunch=false, sampleReceipt='', active=null, queue=false, epoch=0, loading=false, choices=[], msgTimer, noteTimer, saving=Promise.resolve();
-const VERSION='0.5.1';
+const VERSION='0.5.2';
 const stateText={invalid:'需修正',pending:'排队中',check:'待核对',sending:'发送中',running:'运行中',match:'待关联',waiting:'待处理',done:'已完成',failed:'失败',skip:'已跳过',stopped:'已停止',uncertain:'待复查'};
 const verdictText={'':'未评',pass:'通过',partial:'部分通过',fail:'未通过'};
 // A metric is a view over data already captured from WorkBuddy. Selecting one
@@ -284,6 +284,7 @@ function save(){
 }
 async function readEnvironment() {
   env=await rpc('env');
+  if(env.ax)resetNotice='';
   if(!env.running){connectedThisLaunch=false;sampleReceipt=''}
   if($('#agree'))updateReady();
   if(!root.childNodes.length||page==='setup'||!run)draw();
@@ -308,9 +309,9 @@ function setup(){
   const sampleDone=run?.sample&&run.id===sampleReceipt&&run.tasks[0].state==='done';
   return `<div class=setup><div class=start><div class=mark>${I('logo',42)}</div><h1>连接你的 WorkBuddy</h1><p class=soft style="margin-top:9px">在这台 Mac 上运行评测，题集和报告由你保管。</p><div class=group>${
     row('laptop','WorkBuddy 客户端',env.running?'已打开 · 版本 '+esc(env.version||'未知')+' · 请确认已登录':env.installed?'请打开 WorkBuddy 并登录自己的账号。':'请先安装 WorkBuddy，再登录自己的账号。',env.running?ok:B(env.installed?'open':'install',env.installed?'打开登录':'官方下载 '+I('arrow',15)))+
-    row('shield','辅助功能权限',env.ax?'在 WorkBuddy 逐题新建普通会话并发送原题。':'自动发题前需要先启用辅助功能。',env.ax?ok:B('settings','前往设置 '+I('arrow',15)))+
+    row('shield','辅助功能权限',env.ax?'在 WorkBuddy 逐题新建普通会话并发送原题。':'自动发题前需要先启用辅助功能。'+(env.running&&!env.ax?' 开关已打开仍未就绪？'+link('resetAX','重置授权'):''),env.ax?ok:B('settings','前往设置 '+I('arrow',15)))+
     row('message','试跑一道题',sampleDone?'已收到本次示例回答。':'用当前账号发送一句问候，会消耗模型额度。',sampleDone?link('desk','查看回答'):B('sample','试跑示例','btn',!env.running||!env.ax||busy()||loading?'disabled':''))
-  }</div><section style="justify-content:space-between">${run?link('desk','查看评测记录'):B('import',loading?'读取中…':'先导入题集','link',loading?'disabled':'')}${link('template','下载样表') }${B('refresh','重新检查','btn primary big')}</section></div></div>`;
+  }</div>${!env.ax&&resetNotice?'<div class="notice" style="text-align:left;margin:0 0 14px">'+esc(resetNotice)+'</div>':''}<section style="justify-content:space-between">${run?link('desk','查看评测记录'):B('import',loading?'读取中…':'先导入题集','link',loading?'disabled':'')}${link('template','下载样表') }${B('refresh','重新检查','btn primary big')}</section></div></div>`;
 }
 function tasks(){
   const q=search.trim().toLowerCase();
@@ -491,7 +492,7 @@ function updateReady(){
   $('#access').className='state '+(ok?'green':'warn');
   $('#access').innerHTML='<i class=dot></i>'+(!env.running?'WorkBuddy 未打开':env.ax?'辅助功能已就绪':'辅助功能未就绪');
   $('#needAccess').hidden=ok;
-  $('#needAccess').innerHTML=env.running?'自动发题需要允许 BuddyBench 使用辅助功能。 '+link('settings','前往设置')+'　'+link('refresh','重新检查'):
+  $('#needAccess').innerHTML=env.running?(resetNotice?esc(resetNotice)+' ': '自动发题需要允许 BuddyBench 使用辅助功能。 ')+link('settings','前往设置')+'　'+link('resetAX','重置授权')+'　'+link('refresh','重新检查'):
     (env.installed?link('open','打开 WorkBuddy'):link('install','安装 WorkBuddy'))+'　'+link('refresh','重新检查');
   $('#caps').hidden=run.sample;
   for(const el of document.querySelectorAll('.route'))el.textContent=el.dataset.risk?'本人处理':'自动';
@@ -899,6 +900,12 @@ function exportOption(action,title,desc){
 const actions={
   close:closeModal,refresh:readEnvironment,open:()=>rpc('open'),settings:()=>rpc('settings'),install:()=>rpc('install'),
   sample:()=>accept(true),import:pick,accept:()=>accept(),template:()=>output('csv',true),
+  resetAX:async()=>{
+    try{await rpc('resetAccess')}
+    catch(e){toast('未能重置辅助功能授权：'+(e.message||e));return}
+    resetNotice='已清除旧的辅助功能授权。请在「辅助功能」列表点 + 添加 /Applications/BuddyBench.app 并打开开关，再回到这里点「重新检查」。';
+    await readEnvironment();
+  },
   desk:()=>{page='desk';draw()},setup:async()=>{page='setup';await readEnvironment()},
   start:()=>start(),launch,
   current:()=>select(run.tasks.indexOf(focusJob()),true),

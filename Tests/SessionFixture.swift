@@ -15,7 +15,8 @@ final class Driver {
     init() {
         var db: OpaquePointer?
         precondition(sqlite3_open(Self.root.appendingPathComponent("workbuddy.db").path,&db)==SQLITE_OK)
-        sqlite3_busy_timeout(db, 2000)
+        sqlite3_busy_timeout(db, 8000)
+        sqlite3_exec(db,"PRAGMA journal_mode=WAL;",nil,nil,nil)
         defer { sqlite3_close(db) }
         let schema = """
           CREATE TABLE spaces(id TEXT PRIMARY KEY, name TEXT, user_id TEXT, status TEXT, deleted_at INTEGER,
@@ -47,7 +48,7 @@ final class Driver {
         try! FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
         var db: OpaquePointer?
         precondition(sqlite3_open(Self.root.appendingPathComponent("workbuddy.db").path,&db)==SQLITE_OK)
-        sqlite3_busy_timeout(db, 2000)
+        sqlite3_busy_timeout(db, 8000)
         defer { sqlite3_close(db) }
         precondition(existing == (count > 1) && group.hasPrefix("评测-"))
         if !existing {

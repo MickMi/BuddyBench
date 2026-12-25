@@ -296,6 +296,27 @@ private final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             driver.previewTarget { reply($0, nil) }
         case "open": driver.open(); reply(true,nil)
         case "settings": driver.settings(); reply(true,nil)
+        case "resetAccess":
+            let bundle = Bundle.main.bundleIdentifier ?? "local.buddybench.mac"
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            task.arguments = ["reset", "Accessibility", bundle]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            do {
+                try task.run()
+                task.waitUntilExit()
+                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if task.terminationStatus == 0 {
+                    driver.settings()
+                    reply(["ok": true, "message": output] as Object, nil)
+                } else {
+                    reply(nil, output.isEmpty ? "无法重置辅助功能授权（错误 \(task.terminationStatus)）。"
+                                              : "无法重置辅助功能授权：\(output)")
+                }
+            } catch { reply(nil, "无法重置辅助功能授权：\(error.localizedDescription)") }
         case "install": NSWorkspace.shared.open(URL(string:"https://www.workbuddy.cn/")!); reply(true,nil)
         case "copy":
             let paste = NSPasteboard.general

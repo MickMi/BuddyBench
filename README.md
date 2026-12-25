@@ -1,16 +1,22 @@
-# BuddyBench 0.5.1 · Mac 并行评测版
+# BuddyBench 0.5.2 · Mac 并行评测版
 
-[下载 0.5.1](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.1) · [快速开始](快速开始.txt) · [评测样表](评测样表.csv) · [HTML 报告样例](docs/报告样例-0.5.1.html) · [产品需求](docs/PRD.md)
+[下载 0.5.2](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.2) · [快速开始](快速开始.txt) · [评测样表](评测样表.csv) · [HTML 报告样例](docs/报告样例-0.5.2.html) · [产品需求](docs/PRD.md)
 
 用个人已登录的 WorkBuddy 运行一批单轮任务，逐题查看回答、模型请求、工具调用、技能与耗时。运行时使用系统自带的 AppKit、WebKit、辅助功能、SQLite 及解压工具。普通用户只需要 Mac 应用和自己的 WorkBuddy。工具没有远程执行服务，也不会获取登录凭据。本版只支持自动发题，需要先启用辅助功能。
 
 ## 安装（三步）
 
-1. **下载文件**　打开 [Releases](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.1)，下载 `BuddyBench-0.5.1.dmg`（推荐）。打开磁盘映像，把 `BuddyBench.app` 拖进「应用程序」。`BuddyBench-Mac-0.5.1.zip` 内容相同，按需选用；其余 `.txt`、`.md`、`.html` 是说明和样例，不用安装。
+1. **下载文件**　打开 [Releases](https://github.com/MickMi/BuddyBench/releases/tag/v0.5.2)，下载 `BuddyBench-0.5.2.dmg`（推荐）。打开磁盘映像，把 `BuddyBench.app` 拖进「应用程序」。`BuddyBench-Mac-0.5.2.zip` 内容相同，按需选用；其余 `.txt`、`.md`、`.html` 是说明和样例，不用安装。
 2. **信任应用**　首次打开若提示无法验证开发者或已损坏，打开「系统设置 → 隐私与安全性」，在「安全性」下方点「仍要打开」，按提示输入密码。若没有出现「仍要打开」，在终端执行 `xattr -dr com.apple.quarantine /Applications/BuddyBench.app` 后再打开。本包为临时签名的预览版，尚未完成 Apple 开发者签名和公证。
 3. **启用辅助功能**　先退出 BuddyBench。打开「系统设置 → 隐私与安全性 → 辅助功能」，点加号添加 `/Applications/BuddyBench.app` 并打开开关，再重新打开 BuddyBench。连接页显示「已就绪」后即可自动发题。
 
-   如果列表里已有 BuddyBench 且开关是开的，应用里仍显示未就绪：该条目多半属于旧版本或磁盘映像里的同名副本（预览版使用临时签名，每个构建都会被系统当成不同应用）。在辅助功能列表中选中所有 BuddyBench 条目，点减号删除，再重新添加 `/Applications/BuddyBench.app`；也可在终端执行 `tccutil reset Accessibility local.buddybench.mac` 后重试。建议先推出旧版磁盘映像，避免选到副本。
+   如果列表里已有 BuddyBench 且开关是开的，应用里仍显示未就绪：该条目多半属于旧版本或磁盘映像里的同名副本（预览版使用临时签名，每个构建都会被系统当成不同应用）。在 BuddyBench 的连接页或「开始评测」弹窗里点「重置授权」，应用会清除旧的辅助功能授权记录并打开辅助功能面板；在列表中点「+」重新添加 `/Applications/BuddyBench.app` 并打开开关，回应用点「重新检查」。也可以在终端执行 `tccutil reset Accessibility local.buddybench.mac` 后重试。建议先退出旧版磁盘映像，避免选到副本。
+
+## v0.5.2 · 2026-12-25 · 应用内重置辅助功能授权
+
+- 辅助功能未就绪时，连接页和「开始评测」弹窗提供「重置授权」：应用清除旧的 BuddyBench 辅助功能授权记录（`tccutil reset Accessibility`），并直接打开「辅助功能」面板。用户只需点「+」添加 `/Applications/BuddyBench.app` 并开启开关，再点「重新检查」。
+- 重置后页面会保留操作提示，直到授权通过；失败时提示原因，不影响已导入的题集。
+- 适用于临时签名预览版升级到新构建后旧开关仍在、但应用始终显示未就绪的情况。
 
 ## v0.5.1 · 2026-12-25 · 仅保留自动发题
 
