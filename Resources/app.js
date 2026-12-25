@@ -15,7 +15,7 @@ const when=n=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'时间未知
 let env={}, run=null, page='setup', selected=0, tab=0, search='', filter='', runs=[], preview=null, view='detail';
 let firstBinding=null, previewTarget={}, checkingTarget=false, resetNotice='';
 let connectedThisLaunch=false, sampleReceipt='', active=null, queue=false, epoch=0, loading=false, choices=[], msgTimer, noteTimer, saving=Promise.resolve();
-const VERSION='0.5.2';
+const VERSION='0.5.3';
 const stateText={invalid:'需修正',pending:'排队中',check:'待核对',sending:'发送中',running:'运行中',match:'待关联',waiting:'待处理',done:'已完成',failed:'失败',skip:'已跳过',stopped:'已停止',uncertain:'待复查'};
 const verdictText={'':'未评',pass:'通过',partial:'部分通过',fail:'未通过'};
 // A metric is a view over data already captured from WorkBuddy. Selecting one
@@ -903,7 +903,7 @@ const actions={
   resetAX:async()=>{
     try{await rpc('resetAccess')}
     catch(e){toast('未能重置辅助功能授权：'+(e.message||e));return}
-    resetNotice='已清除旧的辅助功能授权。请在「辅助功能」列表点 + 添加 /Applications/BuddyBench.app 并打开开关，再回到这里点「重新检查」。';
+    resetNotice='已清除旧的辅助功能授权（若列表里仍有 BuddyBench 旧条目，请点减号删除）。请在「辅助功能」列表点 + 添加 /Applications/BuddyBench.app 并打开开关，再回到这里点「重新检查」。';
     await readEnvironment();
   },
   desk:()=>{page='desk';draw()},setup:async()=>{page='setup';await readEnvironment()},

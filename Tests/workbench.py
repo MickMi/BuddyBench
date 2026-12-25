@@ -131,7 +131,7 @@ with sync_playwright() as playwright:
     assert '已选 7 项指标' in p.locator('.panel').inner_text() and p.locator('.exportList .picker').count()==3
     click('json')
     report=json.loads(p.evaluate("stub.seen.filter(m=>m.op==='export').at(-1).text"))
-    assert report['version']=='0.5.2' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
+    assert report['version']=='0.5.3' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
     assert report['tasks'][0]['totalMs']==24600 and report['tasks'][2]['state']=='需修正'
     result=report['tasks'][0]
     assert result['session']==p.evaluate('run.tasks[0].session')

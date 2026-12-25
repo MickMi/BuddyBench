@@ -301,20 +301,27 @@ private final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             task.arguments = ["reset", "Accessibility", bundle]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
+            let outPipe = Pipe(), errPipe = Pipe()
+            task.standardOutput = outPipe
+            task.standardError = errPipe
             do {
                 try task.run()
                 task.waitUntilExit()
-                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if task.terminationStatus == 0 {
+                func text(_ data: Data) -> String {
+                    String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                }
+                let output = text(outPipe.fileHandleForReading.readDataToEndOfFile())
+                let errors = text(errPipe.fileHandleForReading.readDataToEndOfFile())
+                // Some macOS versions print a stderr "Failed to reset" attempt and still
+                // reset the user's approval, printing "Successfully reset" to stdout.
+                let reset = output.localizedCaseInsensitiveContains("Successfully reset")
+                if task.terminationStatus == 0 || reset {
                     driver.settings()
                     reply(["ok": true, "message": output] as Object, nil)
                 } else {
-                    reply(nil, output.isEmpty ? "无法重置辅助功能授权（错误 \(task.terminationStatus)）。"
-                                              : "无法重置辅助功能授权：\(output)")
+                    let detail = errors.isEmpty ? output : errors
+                    reply(nil, detail.isEmpty ? "无法重置辅助功能授权（错误 \(task.terminationStatus)）。"
+                                              : "无法重置辅助功能授权：\(detail)")
                 }
             } catch { reply(nil, "无法重置辅助功能授权：\(error.localizedDescription)") }
         case "install": NSWorkspace.shared.open(URL(string:"https://www.workbuddy.cn/")!); reply(true,nil)
