@@ -79,11 +79,8 @@ with sync_playwright() as playwright:
         if not p.locator('#agree').count():
             click('start')
         assert p.locator('[data-do=launch]').is_disabled()
+        assert not p.locator('#manual').count()
         p.locator('#agree').check()
-        if not p.evaluate('stub.ax'):
-            assert p.locator('[data-do=launch]').is_disabled()
-            assert not p.locator('#manual').is_checked()
-            p.locator('#manual').check()
         click('launch')
     def load_pair():
         page=load()
@@ -133,7 +130,7 @@ with sync_playwright() as playwright:
     assert '已选 7 项指标' in p.locator('.panel').inner_text() and p.locator('.exportList .picker').count()==3
     click('json')
     report=json.loads(p.evaluate("stub.seen.filter(m=>m.op==='export').at(-1).text"))
-    assert report['version']=='0.5.0' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
+    assert report['version']=='0.5.1' and report['metrics']==['totalMs','firstMs','modelCalls','toolCalls','failedCalls','verdict','note']
     assert report['tasks'][0]['totalMs']==24600 and report['tasks'][2]['state']=='需修正'
     result=report['tasks'][0]
     assert result['session']==p.evaluate('run.tasks[0].session')
@@ -168,12 +165,12 @@ with sync_playwright() as playwright:
     assert doc.startswith('<!doctype html>') and '<title>小店日常巡检 · BuddyBench 评测报告</title>' in doc
     assert '测试技能' in doc and 'minishop-connector' in doc and '核对一致，字段完整' in doc and '调用链 · 3 条' in doc
     assert 'vbadge v-pass' in doc and '<img' not in doc and '&lt;img src=x onerror=alert(1)&gt;' in doc
-    click('current');click('prepare')
-    assert p.evaluate(count)==1
-    click('recheck');click('choose')
-    wait("run.tasks[1].state==='done'")
-    assert p.evaluate(count)==1
-    print('setup, import, preview, queue, rendered answer, trace, reference, manual write, CSV and JSON OK')
+    click('current')
+    assert '不会自动发送' in p.locator('.notice').inner_text() and not p.locator('[data-do=prepare]').count()
+    click('skip')
+    wait("!busy()&&run.tasks[1].state==='skip'")
+    assert p.evaluate(count)==1 and not p.locator('[data-do=copyQ]').count()
+    print('setup, import, preview, queue, rendered answer, trace, reference, risk skip, CSV and JSON OK')
     p=load();click('import');p.wait_for_selector('#agree')
     assert '标准 · 7 项' in p.locator('.startPanel .metricSummary').inner_text()
     p.locator('.startPanel .metricPick summary').click()
@@ -196,11 +193,20 @@ with sync_playwright() as playwright:
     p.locator('.overviewTable tbody tr').first.click()
     assert '旧回答' in p.locator('.answer').inner_text() and p.locator('input[name=verdict]:checked').input_value()==''
     print('metric presets, minimum-one guard, pre-launch persistence and legacy batch defaults OK')
-    p=load();p.evaluate("stub.ax=false;refreshEnv()");setup()
-    click('recheck');click('choose')
-    wait("run.tasks[0].state==='done'");assert p.evaluate(count)==0
-    assert p.evaluate(batches)==[[]]
-    print('manual matching without accessibility OK')
+    p=load();p.evaluate("stub.ax=false;refreshEnv()")
+    assert p.locator('[data-do=sample]').is_disabled() and '自动发题前需要先启用辅助功能' in p.locator('.setup').inner_text()
+    click('import');p.wait_for_selector('#agree')
+    assert not p.locator('#manual').count()
+    assert '辅助功能未就绪' in p.locator('#access').inner_text()
+    p.locator('#agree').check()
+    assert p.locator('[data-do=launch]').is_disabled()
+    p.evaluate("stub.ax=true;refreshEnv()")
+    wait("!document.querySelector('[data-do=launch]').disabled")
+    assert '辅助功能已就绪' in p.locator('#access').inner_text()
+    click('launch')
+    wait("!queue&&run.tasks[0].state==='done'")
+    assert p.evaluate(count)==1
+    print('accessibility required for auto start, no manual fallback OK')
     p=load();p.evaluate("stub.problem='发送状态不明，请勿重复发送。'");setup()
     wait("run.tasks[0].state==='uncertain'")
     assert not p.locator('[data-do=copyQ]').count()
@@ -464,7 +470,7 @@ with sync_playwright() as playwright:
         };void 0""")
     setup();wait("!busy()&&run.tasks.every(t=>t.state==='done')")
     assert p.evaluate("run.tasks.map(t=>t.result.modeID)")==['example','catalog']
-    print('manual approval barrier and per-row mixed mode receipts OK')
+    print('mixed mode receipts and per-row mode verification OK')
 
     p=pool(5)
     p.evaluate("""stub.rows.forEach((t,i)=>{

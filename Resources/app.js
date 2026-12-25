@@ -14,8 +14,8 @@ const sec=n=>Number.isFinite(n)&&n>=0?(n>0&&n<100?'<0.1':(n/1000).toFixed(1))+' 
 const when=n=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'时间未知';
 let env={}, run=null, page='setup', selected=0, tab=0, search='', filter='', runs=[], preview=null, view='detail';
 let firstBinding=null, previewTarget={}, checkingTarget=false;
-let connectedThisLaunch=false, sampleReceipt='', active=null, queue=false, manual=false, epoch=0, loading=false, choices=[], msgTimer, noteTimer, saving=Promise.resolve();
-const VERSION='0.5.0';
+let connectedThisLaunch=false, sampleReceipt='', active=null, queue=false, epoch=0, loading=false, choices=[], msgTimer, noteTimer, saving=Promise.resolve();
+const VERSION='0.5.1';
 const stateText={invalid:'需修正',pending:'排队中',check:'待核对',sending:'发送中',running:'运行中',match:'待关联',waiting:'待处理',done:'已完成',failed:'失败',skip:'已跳过',stopped:'已停止',uncertain:'待复查'};
 const verdictText={'':'未评',pass:'通过',partial:'部分通过',fail:'未通过'};
 // A metric is a view over data already captured from WorkBuddy. Selecting one
@@ -291,7 +291,7 @@ async function readEnvironment() {
 }
 window.refreshEnv=()=>guard(readEnvironment);
 function conn(){
-  if((queue||live.size)&&!manual)return '<i class="dot blue"></i>评测占用 WorkBuddy';
+  if(queue||live.size)return '<i class="dot blue"></i>评测占用 WorkBuddy';
   const verified=connectedThisLaunch;
   return `<i class="dot ${env.running?'green':'soft'}"></i>${!env.installed?'安装 WorkBuddy':!env.running?'打开 WorkBuddy':verified?'WorkBuddy 已连接':'WorkBuddy 已打开'}`;
 }
@@ -308,8 +308,8 @@ function setup(){
   const sampleDone=run?.sample&&run.id===sampleReceipt&&run.tasks[0].state==='done';
   return `<div class=setup><div class=start><div class=mark>${I('logo',42)}</div><h1>连接你的 WorkBuddy</h1><p class=soft style="margin-top:9px">在这台 Mac 上运行评测，题集和报告由你保管。</p><div class=group>${
     row('laptop','WorkBuddy 客户端',env.running?'已打开 · 版本 '+esc(env.version||'未知')+' · 请确认已登录':env.installed?'请打开 WorkBuddy 并登录自己的账号。':'请先安装 WorkBuddy，再登录自己的账号。',env.running?ok:B(env.installed?'open':'install',env.installed?'打开登录':'官方下载 '+I('arrow',15)))+
-    row('shield','辅助功能权限',env.ax?'在 WorkBuddy 逐题新建普通会话并发送原题。':'允许自动发题，或选择手动发送。',env.ax?ok:B('settings','前往设置 '+I('arrow',15)))+
-    row('message','试跑一道题',sampleDone?'已收到本次示例回答。':'用当前账号发送一句问候，会消耗模型额度。',sampleDone?link('desk','查看回答'):B('sample',env.ax?'试跑示例':'手动试跑','btn',!env.running||busy()||loading?'disabled':''))
+    row('shield','辅助功能权限',env.ax?'在 WorkBuddy 逐题新建普通会话并发送原题。':'自动发题前需要先启用辅助功能。',env.ax?ok:B('settings','前往设置 '+I('arrow',15)))+
+    row('message','试跑一道题',sampleDone?'已收到本次示例回答。':'用当前账号发送一句问候，会消耗模型额度。',sampleDone?link('desk','查看回答'):B('sample','试跑示例','btn',!env.running||!env.ax||busy()||loading?'disabled':''))
   }</div><section style="justify-content:space-between">${run?link('desk','查看评测记录'):B('import',loading?'读取中…':'先导入题集','link',loading?'disabled':'')}${link('template','下载样表') }${B('refresh','重新检查','btn primary big')}</section></div></div>`;
 }
 function tasks(){
@@ -396,19 +396,17 @@ function trace(r,environment){
 }
 
 function helper(t){
-  const current=t.id===active, review=(!queue||manual)&&(!active||current)&&(!live.size||current);
+  const current=t.id===active, review=!queue&&(!active||current)&&(!live.size||current);
   let hint=t.issue||t.hint||t.result?.error||'',actions='';
   if(t.state==='pending'&&t.risk)hint=t.risk;
   if(t.state==='match'&&t.noResend&&!hint)hint='正在核对已发出的题目，请勿重复发送。';
   if(t.state==='check'&&current){
-    hint=t.risk||'请核对 WorkBuddy 中的应用、模式和模型，手动新建独立任务。';
-    actions=B('prepare',t.risk?'已核对，转为手动发送':'准备手动发送','btn primary')+link('skip','跳过本题');
+    hint=(t.risk||'本题需要核对。')+' 本题不会自动发送，请跳过本题。';
+    actions=link('skip','跳过本题');
   }
   if(['match','uncertain','waiting','running'].includes(t.state)){
     if(t.state==='match'&&!t.session&&!t.noResend&&!choices.length){
-      if(!hint)hint='请在 WorkBuddy 新建任务，只发送一次原题。返回后选择匹配的会话。';
-      else if(!hint.includes('正在核对'))hint+=' 如未发送，请在对应的新任务中手动发送一次原题。';
-      actions+=B('copyQ',I('copy')+'复制原题');
+      if(!hint)hint='未找到与原题匹配的新会话，请在 WorkBuddy 核对。';
     }
     if(!hint)hint=t.state==='running'?'正在读取本次会话，等待 WorkBuddy 完成本题。':'请在 WorkBuddy 核对当前任务。';
     actions+=B('open','打开 WorkBuddy');
@@ -447,7 +445,7 @@ function select(i,auto=false){
   $('.selected')?.scrollIntoView({block:'nearest'});
 }
 function openRun(obj) {
-  clearReaders();firstBinding=null;run=obj;manual=false;
+  clearReaders();firstBinding=null;run=obj;
   search='';filter='';selected=0;tab=0;page='desk';view='detail';
   run.metrics=normMetrics(run.metrics);
   for(const t of run.tasks){if(!['pass','partial','fail'].includes(t.verdict))t.verdict='';t.note=typeof t.note==='string'?t.note:''}
@@ -489,15 +487,14 @@ async function accept(sample=false){
 }
 function updateReady(){
   if(!$('#agree'))return;
-  const hand=$('#manual').checked;
-  const ok=env.running&&(env.ax||hand);
+  const ok=env.running&&env.ax;
   $('#access').className='state '+(ok?'green':'warn');
-  $('#access').innerHTML='<i class=dot></i>'+(!env.running?'WorkBuddy 未打开':hand?'手动发送':env.ax?'辅助功能已就绪':'辅助功能未就绪');
+  $('#access').innerHTML='<i class=dot></i>'+(!env.running?'WorkBuddy 未打开':env.ax?'辅助功能已就绪':'辅助功能未就绪');
   $('#needAccess').hidden=ok;
   $('#needAccess').innerHTML=env.running?'自动发题需要允许 BuddyBench 使用辅助功能。 '+link('settings','前往设置')+'　'+link('refresh','重新检查'):
     (env.installed?link('open','打开 WorkBuddy'):link('install','安装 WorkBuddy'))+'　'+link('refresh','重新检查');
-  $('#caps').hidden=hand||run.sample;
-  for(const el of document.querySelectorAll('.route'))el.textContent=hand||el.dataset.risk?'本人处理':'自动';
+  $('#caps').hidden=run.sample;
+  for(const el of document.querySelectorAll('.route'))el.textContent=el.dataset.risk?'本人处理':'自动';
   const go=$('[data-do=launch]');
   go.textContent=checkingTarget?'核对中…':'开始评测';
   go.disabled=checkingTarget||loading||!$('#agree').checked||!ok;
@@ -532,8 +529,7 @@ async function start(imported=false){
     <div class=metricSection><details class=metricPick><summary><b>评测指标</b><span class=metricSummary>${esc(metricSummary(run.metrics))}</span><span class=grow></span><small>展开调整</small></summary>
       <div class=metricPickBody>${metricPanel(run.metrics)}<p class="mini soft">只影响结果总览、逐题明细和导出，不改变发题、权限或取数。每批至少保留 1 项。</p></div></details></div>
     ${risk?'<div class="mini warn">'+risk+' 题需本人核对，自动队列将在这些题前暂停。</div>':''}
-    <div class=checks><label><input type=checkbox id=agree>已核对原题和额度，评测期间不操作 WorkBuddy</label>
-    <label class="mini soft"><input type=checkbox id=manual>逐题手动发送</label></div>`,B('launch','开始评测','btn primary','disabled'));
+    <div class=checks><label><input type=checkbox id=agree>已核对原题和额度，评测期间不操作 WorkBuddy</label></div>`,B('launch','开始评测','btn primary','disabled'));
   const panel=$('.panel');
   panel.classList.add('startPanel');
   checkingTarget=!!(env.ax&&env.running);
@@ -550,10 +546,9 @@ async function start(imported=false){
   }
 }
 async function launch(){
-  if(busy()||loading||checkingTarget||!$('#agree')?.checked||!env.running||(!env.ax&&!$('#manual').checked))return;
-  manual=$('#manual').checked;
+  if(busy()||loading||checkingTarget||!$('#agree')?.checked||!env.running||!env.ax)return;
   run.metrics=normMetrics(run.metrics);
-  run.limit=manual||run.sample?1:cap(Number($('[name=cap]:checked')?.value));
+  run.limit=run.sample?1:cap(Number($('[name=cap]:checked')?.value));
   run.effectiveLimit=run.rateCount?effective():run.limit;
   run.startedAt??=Date.now();delete run.endedAt;
   closeModal();
@@ -563,7 +558,7 @@ async function launch(){
   const items=[];
   for(const t of run.tasks){
     if(started(t)||!['pending','check'].includes(t.state))continue;
-    if(manual||t.risk)break;
+    if(t.risk)break;
     items.push({id:t.id,q:t.question,mode:t.mode||''});
   }
   await save();
@@ -643,10 +638,10 @@ async function next(){
         await release(true);draw();await save();toast('这批任务已结束。');return;
       }
       const t=run.tasks[i];
-      if(t.risk||manual){
+      if(t.risk){
         if(live.size)return;
         active=t.id;choices=[];t.state='check';select(i,true);
-        if(t.risk){await release(true);draw();await save()}else await prepare();
+        await release(true);draw();await save();
         return;
       }
       const delay=(run.backoffUntil||0)-Date.now();
@@ -659,7 +654,7 @@ async function next(){
   }
 }
 async function dispatch(t,v){
-  t.since=Date.now();t.hint='';t.state='sending';t.manual=false;
+  t.since=Date.now();t.hint='';t.state='sending';
   const job=reader(t);draw();
   try{await save()}catch(e){
     if(running(job,v)){detach(t);t.state='pending';delete t.since}
@@ -676,7 +671,7 @@ async function dispatch(t,v){
     await release(true);select(run.tasks.indexOf(t),true);await save();return;
   }
   if(delivery==='drafted'&&problem){
-    t.state='match';t.manual=true;t.hint=problem;active=t.id;
+    t.state='match';t.noResend=true;t.hint=problem;active=t.id;
     await release(true);select(run.tasks.indexOf(t),true);await save();return;
   }
   if(delivery!=='sent'||problem||!environment?.model){
@@ -687,20 +682,11 @@ async function dispatch(t,v){
   draw();await save();
   if(running(job,v))await scan(t,v);
 }
-async function prepare(){
-  const t=focusJob();
-  if(!t||t.state!=='check'||live.size)return;
-  const v=epoch;
-  t.state='match';t.manual=true;t.since=Date.now();t.hint='';
-  const j=reader(t);
-  draw();await save();
-  if(running(j,v))later(j,v,2000);
-}
 async function recheck(t){
-  if(!t.since||(queue&&!manual)||active&&active!==t.id||live.size&&!live.has(t.id))return;
+  if(!t.since||queue||active&&active!==t.id||live.size&&!live.has(t.id))return;
   if(live.get(t.id)?.reading)return;
   detach(t);active=t.id;choices=[];t.hint='正在核对本次会话…';
-  if(!t.session){t.manual=true;if(t.state!=='match')t.noResend=true}
+  if(!t.session&&t.state!=='match')t.noResend=true;
   t.state=t.session?'running':'match';reader(t,Date.now());draw();
   await scan(t,epoch);
 }
@@ -715,7 +701,7 @@ async function scan(t,v){
     if(!running(j,v))return;
     candidates=candidates.filter(c=>c.session&&(!t.session||c.session===t.session)&&
       !run.tasks.some(other=>other.id!==t.id&&other.session?.toLowerCase()===c.session.toLowerCase()));
-    if(!t.session&&candidates.length&&(t.manual||candidates.length>1)){
+    if(!t.session&&candidates.length>1){
       choices=candidates;active=t.id;t.state='match';t.hint='找到 '+choices.length+' 个同题新会话，选择本次发送的那一个。';
       await release(true);select(run.tasks.indexOf(t),true);await save();return;
     }
@@ -765,9 +751,9 @@ async function scan(t,v){
     }else if(t.hint==='正在核对本次会话…'){
       t.hint='未找到匹配的记录，请检查是否在新任务中发送了相同的原题。';draw();
     }
-    const timeout=t.session?1800000:t.manual?600000:90000;
+    const timeout=t.session?1800000:90000;
     if(Date.now()-j.from>timeout){await uncertain(t,'等待超时，请检查登录状态和原会话。核对结果不会再次发送。');return}
-    later(j,v,t.session?1600:t.manual?2200:400);
+    later(j,v,t.session?1600:400);
   }finally{j.reading=false}
 }
 async function uncertain(t,hint){
@@ -914,7 +900,7 @@ const actions={
   close:closeModal,refresh:readEnvironment,open:()=>rpc('open'),settings:()=>rpc('settings'),install:()=>rpc('install'),
   sample:()=>accept(true),import:pick,accept:()=>accept(),template:()=>output('csv',true),
   desk:()=>{page='desk';draw()},setup:async()=>{page='setup';await readEnvironment()},
-  start:()=>start(),launch,prepare,
+  start:()=>start(),launch,
   current:()=>select(run.tasks.indexOf(focusJob()),true),
   select:i=>select(i),pick:i=>select(i),tab:i=>{tab=i;draw(true)},
   view:i=>{view=i?'detail':'overview';tab=0;draw(true);$('article')?.scrollTo(0,0)},
@@ -947,7 +933,6 @@ const actions={
   abandon:()=>dialog('结束本题的结果核对？','<p>本题会标记为未取得，原任务可能仍在运行。请确认已在 WorkBuddy 核对。</p>',B('mark','标为未取得','btn primary')),
   mark:async()=>{closeModal();const t=run.tasks[selected];if(!['uncertain','match','waiting'].includes(t.state))return;detach(t);t.state='failed';t.hint='未取得确定结果，请检查原会话。';await release();draw();await save()},
   copyA:async()=>{if(await rpc('copy',{text:run.tasks[selected].result.answer}))toast('已复制回答原文')},
-  copyQ:async()=>{if(await rpc('copy',{text:run.tasks[selected].question}))toast('已复制原题，请在新任务中发送一次。')},
   export:()=>{
     if(!run)return;
     const ids=normMetrics(run.metrics);
@@ -982,7 +967,7 @@ document.addEventListener('input',e=>{
   }
 });
 document.addEventListener('change',e=>{
-  if(['agree','manual'].includes(e.target.id))updateReady();
+  if(e.target.id==='agree')updateReady();
   if(e.target.id==='filter'){filter=e.target.value;$('.tasks').innerHTML=tasks()}
   if(e.target.name==='metric'){
     const panel=e.target.closest('.panel');if(!panel)return;
