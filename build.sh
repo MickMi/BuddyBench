@@ -19,7 +19,7 @@ app="$build/BuddyBench.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Info.plist "$app/Contents/"
 plutil -lint "$app/Contents/Info.plist"
-cp Resources/index.html Resources/app.js Resources/style.css "$app/Contents/Resources/"
+cp Resources/index.html Resources/app.js Resources/insights.js Resources/report.js Resources/export.js Resources/style.css "$app/Contents/Resources/"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 for arch in arm64 x86_64; do
     echo "Compiling $arch"

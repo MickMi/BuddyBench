@@ -1,15 +1,87 @@
 import Foundation
 import SQLite3
+import Darwin
 
 /// Read-only adapter for the local WorkBuddy transcript. Only a matching first
 /// request can reach the result builder. Never copy arbitrary log objects into it.
 enum Trace {
     typealias Row = [String: Any]
+    // WorkBuddy writes one transcript per session. Each scan owns its
+    // read-only SQLite connection and Turn. The UI and the atomic run writer
+    // never share mutable state with these readers.
+    final class Readers {
+        private let operations = OperationQueue()
+        init() {
+            operations.name = "local.buddybench.receipts"
+            operations.maxConcurrentOperationCount = 3
+            operations.qualityOfService = .userInitiated
+        }
+
+        func submit(firstReceipt: Bool, _ read: @escaping () -> Void) {
+            let item = BlockOperation { autoreleasepool(invoking: read) }
+            item.queuePriority = firstReceipt ? .high : .normal
+            operations.addOperation(item)
+        }
+    }
+
+    // A live poll can revisit the same large append-only log before the next
+    // tool result. Cache just the parsed running row for one authorized run.
+    // Check bindings and enumerate duplicate paths on every scan. Expire
+    // promptly even if a tool-result side file changes without a log append.
+    final class LiveRows {
+        private struct FileStamp: Equatable {
+            let device:dev_t, inode:ino_t, bytes:off_t
+            let modification:Int, modificationNs:Int, change:Int, changeNs:Int
+            init?(_ file:URL) {
+                var info=stat()
+                guard lstat(file.path,&info)==0,(info.st_mode & S_IFMT)==S_IFREG else {return nil}
+                device=info.st_dev;inode=info.st_ino;bytes=info.st_size
+                modification=info.st_mtimespec.tv_sec;modificationNs=info.st_mtimespec.tv_nsec
+                change=info.st_ctimespec.tv_sec;changeNs=info.st_ctimespec.tv_nsec
+            }
+        }
+        private struct Entry {
+            let file:URL, stamp:FileStamp, question:String, since:Int64, snapshot:String?, time:TimeInterval, row:Row
+        }
+        private let lock=NSLock()
+        private let clock:()->TimeInterval
+        private var entries=[String:Entry]()
+        private var hits=0
+        var reused:Int {lock.lock();defer{lock.unlock()};return hits}
+
+        init(clock:@escaping ()->TimeInterval = {ProcessInfo.processInfo.systemUptime}) {self.clock=clock}
+        fileprivate func read(_ file:URL,_ id:String,_ question:String,_ since:Int64,snapshot:String?) throws -> Row? {
+            guard let stamp=FileStamp(file) else {return nil}
+            let time=clock()
+            lock.lock()
+            if let existing=entries[id],existing.file==file,existing.stamp==stamp,
+               existing.question.utf8.elementsEqual(question.utf8),existing.since==since,
+               existing.snapshot==snapshot,time>=existing.time,time-existing.time<6 {
+                hits+=1
+                lock.unlock()
+                return existing.row
+            }
+            entries[id]=nil
+            lock.unlock()
+            // Never hold the lock during file reads, decoding or redaction.
+            let row=try Trace.read(file,id,question,since,snapshot:snapshot)
+            if let row,row["state"] as? String=="running",row["writeSuspected"] as? Bool != true,
+               row["hasSubtasks"] as? Bool != true,FileStamp(file)==stamp {
+                let entry=Entry(file:file,stamp:stamp,question:question,since:since,snapshot:snapshot,time:time,row:row)
+                lock.lock()
+                if entries.count>=100,let first=entries.min(by:{$0.value.time<$1.value.time}) {entries[first.key]=nil}
+                entries[id]=entry
+                lock.unlock()
+            }
+            return row
+        }
+    }
+
     private static let files = FileManager.default
     private static var home: URL { files.homeDirectoryForCurrentUser.appendingPathComponent(".workbuddy") }
 
-    static func scan(question: String, since: Int64, session: String) throws -> [Row] {
-        try scan(question: question, since: since, session: session, root: home)
+    static func scan(question: String, since: Int64, session: String, excluding: Set<String> = [], live: LiveRows? = nil) throws -> [Row] {
+        try scan(question: question, since: since, session: session, root: home, excluding: excluding, live: live)
     }
 
     private static func problem(_ message: String) -> Error {
@@ -17,7 +89,10 @@ enum Trace {
     }
 
     // Only enumerate Project/<UUID>.jsonl. Never expand user input into paths.
-    static func scan(question: String, since: Int64, session: String, root: URL) throws -> [Row] {
+    static func scan(question: String, since: Int64, session: String, root: URL, excluding: Set<String> = [], live: LiveRows? = nil) throws -> [Row] {
+        // Another row's verified session cannot be used for a new question,
+        // even when two spreadsheet rows carry the exact same text.
+        let occupied=Set(excluding.map { $0.lowercased() })
         guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               since > 0, session.isEmpty || UUID(uuidString: session)?.uuidString == session.uppercased()
         else { throw problem("请核对题目、发送时间和会话编号。") }
@@ -41,22 +116,38 @@ enum Trace {
             for folder in try files.contentsOfDirectory(at: projects, includingPropertiesForKeys: Array(directoryKeys)) {
                 guard let info = try? folder.resourceValues(forKeys: directoryKeys),
                       info.isDirectory == true, info.isSymbolicLink == false else { continue }
-                for file in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(fileKeys))
-                    where file.pathExtension == "jsonl" {
+                // For a pinned session, enumerate names (including duplicate
+                // files in other projects) but stat only the matching file.
+                let candidates:[URL]
+                if session.isEmpty {
+                    candidates=try files.contentsOfDirectory(at:folder,includingPropertiesForKeys:Array(fileKeys))
+                } else {
+                    let expected=session.lowercased()+".jsonl"
+                    candidates=try files.contentsOfDirectory(atPath:folder.path)
+                        .filter { $0.lowercased()==expected }
+                        .map { folder.appendingPathComponent($0,isDirectory:false) }
+                }
+                for file in candidates where file.pathExtension == "jsonl" {
                     let id = file.deletingPathExtension().lastPathComponent
-                    guard UUID(uuidString: id)?.uuidString == id.uppercased(),
+                    guard !occupied.contains(id.lowercased()), UUID(uuidString: id)?.uuidString == id.uppercased(),
                           session.isEmpty || session.lowercased() == id.lowercased(),
                           let attrs = try? file.resourceValues(forKeys: fileKeys),
                           attrs.isRegularFile == true, attrs.isSymbolicLink == false,
                           let modified = attrs.contentModificationDate,
                           modified.timeIntervalSince1970 * 1000 >= Double(since) - 1000 else { continue }
-                    guard var row = try read(file, id, question, since),
-                          let started = row["startedAt"] as? Int64, started >= since,
-                          let metadata = try sessionBinding(binding, id: id) else { continue }
+                    guard let (metadata,snapshot) = try sessionBinding(binding, id: id) else {continue}
+                    let parsed:Row?
+                    if let live,!session.isEmpty {
+                        parsed=try live.read(file,id,question,since,snapshot:snapshot)
+                    } else {
+                        parsed=try read(file,id,question,since,snapshot:snapshot)
+                    }
+                    guard var row=parsed,let started=row["startedAt"] as? Int64,started>=since else {continue}
                     guard seen.insert(id.lowercased()).inserted else {
                         throw problem("同一会话有多份记录，请在 WorkBuddy 核对原会话。")
                     }
                     row.merge(metadata) { current, _ in current }
+                    row["account"] = accountAlias(conn, id)
                     // Legacy or unsafe groups cannot be certified. Keep the transcript
                     // available for manual review without exposing someone else's group.
                     let group = try? verifiedGroup(conn, key: id, bySession: true)
@@ -72,6 +163,17 @@ enum Trace {
         return matches.sorted { ($0["startedAt"] as? Int64 ?? 0) < ($1["startedAt"] as? Int64 ?? 0) }
     }
 
+    private static func accountAlias(_ db: OpaquePointer, _ id: String) -> String? {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db,"SELECT user_id FROM sessions WHERE id = ? COLLATE NOCASE",-1,&statement,nil) == SQLITE_OK else { return nil }
+        return id.withCString { ptr in
+            guard sqlite3_bind_text(statement,1,ptr,-1,nil) == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW,
+                  let s = sqlite3_column_text(statement,0) else { return nil }
+            return Evidence.alias("账号",String(cString:s))
+        }
+    }
+
     private static func openDatabase(_ root: URL) throws -> OpaquePointer {
         let db = root.appendingPathComponent("workbuddy.db")
         var handle: OpaquePointer?
@@ -84,6 +186,45 @@ enum Trace {
         }
         sqlite3_busy_timeout(handle, 500)
         return handle
+    }
+
+    // Only a provisional admission signal. It cannot produce a turn, an
+    // answer or a metric. A missing field, concurrent creation or an auto-
+    // generated title falls back to waiting for the original transcript.
+    static func allocation(question:String, submitted:Int64, group:String, root:URL?=nil) throws -> Row? {
+        guard submitted>0, UUID(uuidString:group) != nil, !question.isEmpty else {return nil}
+        let db=try openDatabase(root ?? home)
+        var stmt:OpaquePointer?,binding:OpaquePointer?
+        defer { sqlite3_finalize(binding);sqlite3_finalize(stmt);sqlite3_close(db) }
+        let sql="""
+            SELECT id,title,status FROM sessions
+            WHERE space_id=? AND created_at>=? AND deleted_at IS NULL
+              AND COALESCE(is_background_automation,0)=0 LIMIT 2
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK else{return nil}
+        let key:String?=group.withCString { p -> String? in
+            guard sqlite3_bind_text(stmt,1,p,-1,nil)==SQLITE_OK,
+                  sqlite3_bind_int64(stmt,2,submitted)==SQLITE_OK,
+                  sqlite3_step(stmt)==SQLITE_ROW,let rawID=sqlite3_column_text(stmt,0),
+                  let title=sqlite3_column_text(stmt,1),let status=sqlite3_column_text(stmt,2),
+                  ["active","working"].contains(String(cString:status)),
+                  sqlite3_column_bytes(stmt,1)==question.utf8.count,
+                  String(cString:title).utf8.elementsEqual(question.utf8) else {return nil}
+            let id=String(cString:rawID)
+            guard UUID(uuidString:id) != nil,sqlite3_step(stmt)==SQLITE_DONE else{return nil}
+            return id
+        }
+        guard let id=key,let verified=try verifiedGroup(db,key:id,bySession:true),verified.id==group,
+              sqlite3_prepare_v2(db,bindingSQL,-1,&binding,nil)==SQLITE_OK,
+              let (env,snapshot)=try sessionBinding(binding,id:id),snapshot?.isEmpty==false,
+              let alias=accountAlias(db,id) else{return nil}
+        var proof=env
+        proof["session"]=id
+        proof["groupVerified"]=true
+        proof["groupID"]=verified.id
+        proof["groupName"]=verified.name
+        proof["account"]=alias
+        return proof
     }
 
     // Callers pin this ID when the batch creates its group. Never adopt an
@@ -156,7 +297,8 @@ enum Trace {
                json_extract(s.buddy_binding_json,'$.presentation.brandName') AS brand,
                COALESCE(json_extract(s.buddy_binding_json,'$.selection.modeId'),
                         json_extract(s.buddy_binding_json,'$.runtime.industryMode.id')) AS mode_id,
-               json_extract(s.buddy_binding_json,'$.runtime.industryMode.applicationId') AS app_id
+               json_extract(s.buddy_binding_json,'$.runtime.industryMode.applicationId') AS app_id,
+               json_extract(s.buddy_binding_json,'$.runtime.availableSkills') AS available
           FROM sessions s
          WHERE s.id = ? COLLATE NOCASE AND s.deleted_at IS NULL
            AND COALESCE(s.is_background_automation, 0) = 0
@@ -164,12 +306,12 @@ enum Trace {
       SELECT c.model, c.permission_mode, c.mode_id, COALESCE(c.app_id,b.application_id),
              COALESCE(json_extract(b.config_json,'$.i18n.source."zh-CN"."brand.title"'),c.brand),
              (SELECT title.value FROM json_each(b.config_json,'$.i18n.source."zh-CN"') AS title
-               WHERE title.key = 'home.modes.' || c.mode_id || '.title')
+               WHERE title.key = 'home.modes.' || c.mode_id || '.title'), c.available, b.snapshot_id
         FROM current c LEFT JOIN buddy_snapshots b
           ON b.snapshot_id = c.buddy_snapshot_id AND (c.app_id IS NULL OR b.application_id = c.app_id)
       """
 
-    private static func sessionBinding(_ stmt: OpaquePointer?, id: String) throws -> Row? {
+    private static func sessionBinding(_ stmt: OpaquePointer?, id: String) throws -> (Row,String?)? {
         try id.withCString { ptr in
             defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
             guard sqlite3_bind_text(stmt, 1, ptr, -1, nil) == SQLITE_OK else {
@@ -190,7 +332,17 @@ enum Trace {
             }
             let mode = [label(4), label(5)].compactMap { $0 }.joined(separator: " · ")
             if !mode.isEmpty { metadata["mode"] = mode }
-            return metadata
+            // Availability is descriptive only. It does not increment load or execution counts.
+            if let raw = sqlite3_column_text(stmt,6), sqlite3_column_bytes(stmt,6) <= 65536,
+               let entries = try? JSONSerialization.jsonObject(with:Data(String(cString:raw).utf8)) as? [Any] {
+                let names = entries.compactMap { item in
+                    identifier((item as? Row)?["name"] ?? item)
+                }
+                if !names.isEmpty || entries.isEmpty { metadata["availableSkills"] = Array(Set(names)).sorted() }
+            }
+            // Keep the snapshot ID internal. The report receives only the verified version.
+            let snapshot = sqlite3_column_text(stmt,7).map { String(cString:$0) }
+            return (metadata,snapshot)
         }
     }
 
@@ -215,11 +367,43 @@ enum Trace {
         return !text.isEmpty && text == normalized(question)
     }
 
-    private static func read(_ file: URL, _ id: String, _ question: String, _ since: Int64) throws -> Row? {
+    private static func read(_ file: URL, _ id: String, _ question: String, _ since: Int64, snapshot: String?) throws -> Row? {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var data = Data()
         var run: Turn?
+        var terminal: Row?, terminalProvider: Row = [:]
+        // WorkBuddy persists automatic context summaries as role=user, even
+        // though the initial merchant request is still in progress. Never
+        // inspect summary text or treat a second real prompt as internal.
+        var boundRequest: String?
+        var summaryID: String?
+        func isContinuation(_ row: Row, _ meta: Row, _ turn: Turn) -> Bool {
+            guard meta["isCompactInternal"] as? Bool == true,
+                  meta["startsNewUserRequest"] as? Bool != true,
+                  let request=boundRequest, !request.isEmpty,
+                  meta["conversationRequestId"] as? String == request,
+                  meta["rootRequestId"] == nil || meta["rootRequestId"] as? String == request,
+                  let at=time(row["timestamp"]), at>=turn.sent else { return false }
+            if meta["isSummary"] as? Bool == true, meta["isCompacted"] as? Bool == true,
+               meta["isCompactContinue"] as? Bool != true,
+               let key=row["id"] as? String, !key.isEmpty {
+                summaryID=key
+                turn.lastReply=""
+                return true
+            }
+            guard meta["isCompactContinue"] as? Bool == true, let summary=summaryID,
+                  row["logicalParentId"] as? String == summary else { return false }
+            summaryID=nil
+            turn.notices.append(["kind":"context","name":"上下文压缩后继续","at":at,
+                                 "source":"同一轮的客户端续接记录","status":"done"])
+            return true
+        }
+        func finish() -> Row? {
+            guard let run else {return nil}
+            run.absorbChildren(rootRequest:boundRequest,until:time(terminal?["timestamp"]))
+            return run.result(terminal ?? [:], terminalProvider)
+        }
         while true {
             let chunk = try handle.read(upToCount: 32768) ?? Data()
             data.append(chunk)
@@ -240,8 +424,20 @@ enum Trace {
                 if row["isMeta"] as? Bool == true || provider["isMeta"] as? Bool == true ||
                     provider["__codebuddyAttachedContext"] != nil { continue }
                 let type = row["type"] as? String
+                if terminal != nil {
+                    // Some receipts are flushed just after the terminal summary.
+                    // Stop at any later user turn and accept only already-bound calls.
+                    if type == "function_call_result", let key = Evidence.scalar(row["callId"]), run?.calls[key] != nil {
+                        run?.consume(row,provider)
+                    } else if type == "message" || type == "function_call" || type == "acp-terminal-state" {
+                        return finish()
+                    }
+                    continue
+                }
                 if type == "message", row["role"] as? String == "user" {
-                    if provider["startsNewUserRequest"] as? Bool == false { continue }
+                    if let run, isContinuation(row,provider,run) { continue }
+                    if provider["startsNewUserRequest"] as? Bool == false,
+                       provider["isCompactInternal"] as? Bool != true { continue }
                     if let run {
                         var partial = run.result()
                         partial["state"] = "waiting"
@@ -249,21 +445,23 @@ enum Trace {
                         return partial
                     }
                     guard let time = time(row["timestamp"]), time >= since, matches(row, question) else { return nil }
-                    run = Turn(id: id, sent: time)
+                    guard provider["isCompactInternal"] as? Bool != true else { return nil }
+                    boundRequest=provider["conversationRequestId"] as? String
+                    run = Turn(id:id,sent:time,snapshot:snapshot,project:file.deletingLastPathComponent())
                 } else if let run {
-                    if type == "acp-terminal-state" { return run.result(row, provider) }
+                    if type == "acp-terminal-state" { terminal = row; terminalProvider = provider; continue }
                     run.consume(row, provider)
                 } else if type == "acp-terminal-state" || type == "message" || type == "function_call" {
                     return nil
                 }
             }
-            if chunk.isEmpty { return run?.result() }
+            if chunk.isEmpty { return finish() }
             if data.count > 32 * 1024 * 1024 { throw problem("单条任务记录过大，请在 WorkBuddy 核对结果。") }
         }
     }
 
     private static func time(_ value: Any?) -> Int64? {
-        guard let n = value as? NSNumber, n.doubleValue.isFinite, n.doubleValue >= 0,
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite, n.doubleValue >= 0,
               n.doubleValue < 100000000000000 else { return nil }
         return n.int64Value
     }
@@ -278,15 +476,7 @@ enum Trace {
 
     // Preserve visible prose. Never export known credential patterns, even if
     // WorkBuddy repeated them in a reply.
-    private static func clean(_ text: String) -> String {
-        let patterns = [
-            #"(?im)^(?:set-cookie|cookie|authorization)\s*:[^\r\n]+"#,
-            #"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_.+/=-]+"#,
-            #"(?i)\b(?:authorization|access[_-]?token|refresh[_-]?token|api[_-]?key|password|secret|token|cookie|sessionid)["']?\s*[:=]\s*["']?[^\s"'&]+"#,
-            #"\b(?:sk-[A-Za-z0-9_-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"#
-        ]
-        return patterns.reduce(text) { $0.replacingOccurrences(of: $1, with: "[凭据已隐藏]", options: .regularExpression) }
-    }
+    private static func clean(_ text: String) -> String { Evidence.redact(text) }
 
     private static func union(_ intervals: [(Int64,Int64)]) -> Int64? {
         guard !intervals.isEmpty else { return nil }
@@ -298,11 +488,7 @@ enum Trace {
         return total
     }
 
-    private static func object(_ value: Any?) -> Row? {
-        if let row = value as? Row { return row }
-        guard let text = value as? String else { return nil }
-        return try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? Row
-    }
+    private static func object(_ value: Any?) -> Row? { Evidence.object(value) }
 
     private static func identifier(_ value: Any?) -> String? {
         guard let text = name(value), text.range(of: #"^[\p{L}\p{N}_.:-]+$"#, options: .regularExpression) != nil else { return nil }
@@ -313,21 +499,6 @@ enum Trace {
         let parts = label.components(separatedBy: "__")
         guard parts.count >= 3, parts.first == "mcp", !parts[2].isEmpty else { return nil }
         return identifier(parts[1])
-    }
-
-    // A completed connector invocation may contain a failed business response.
-    // Read only the two documented envelopes. Never inspect arbitrary data rows.
-    private static func failureCode(_ output: Any?) -> String? {
-        guard let wrapper = object(output) else { return nil }
-        let envelope = object(wrapper["text"]) ?? wrapper
-        for row in [envelope, object(envelope["resp_data"]) ?? [:]] {
-            for key in ["errcode", "error_code"] {
-                guard let raw = row[key] else { continue }
-                let text = (raw as? String) ?? (raw as? NSNumber)?.stringValue ?? ""
-                if let code = Int64(text), code != 0 { return String(code) }
-            }
-        }
-        return nil
     }
 
     // Weixin Store v0.5.0 read paths. Unknown operations require review even if
@@ -378,13 +549,99 @@ enum Trace {
         label == "CommApiCall" || label.hasSuffix("__CommApiCall")
     }
 
+    // A requested version or the current install manifest is not a receipt.
+    // Accept only an exact body match against this call's local, immutable
+    // WorkBuddy snapshot. Never export the path, file content or user name.
+    static func loadedVersion(_ text: String, skill: String, root: URL, snapshot: String) -> String? {
+        let prefix = "Base directory for this skill: "
+        guard skill.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}$"#, options:.regularExpression) != nil,
+              text.hasPrefix(prefix), let newline = text.firstIndex(of:"\n") else { return nil }
+        let path=String(text[..<newline].dropFirst(prefix.count)).trimmingCharacters(in:.whitespacesAndNewlines)
+        // macOS can spell the same local root as /private/tmp or /tmp.
+        // Validate the raw suffix before resolving any aliases in the receipt.
+        let folders=[root,root.standardizedFileURL].map { $0.appendingPathComponent("buddy-snapshots").path+"/" }
+        guard path.utf8.count<2048,let folder=folders.first(where:{path.hasPrefix($0)}) else {return nil}
+        let parts=path.dropFirst(folder.count).split(separator:"/",omittingEmptySubsequences:false).map(String.init)
+        guard (parts.count==3 || (parts.count==6 && parts[2]==".capabilities" && parts[4]=="skills")),
+              parts[0].hasPrefix("bs_"),parts[0]==snapshot,parts[1]=="skills",parts.last==skill,
+              parts.allSatisfy({$0.range(of:#"^[A-Za-z0-9_.-]+$"#,options:.regularExpression) != nil && $0 != "." && $0 != ".."}) else {return nil}
+        let url=URL(fileURLWithPath:path).appendingPathComponent("SKILL.md")
+        // WorkBuddy maps .capabilities/<id>/skills to the same snapshot's
+        // mode--<id> directory. Permit this internal alias, never an escape.
+        let resolved=url.resolvingSymlinksInPath()
+        let scope=root.resolvingSymlinksInPath().path+"/buddy-snapshots/"+parts[0]+"/skills/"
+        guard resolved.path.hasPrefix(scope),resolved.lastPathComponent=="SKILL.md",
+              resolved.deletingLastPathComponent().lastPathComponent==skill,
+              let info=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]),
+              info.isRegularFile==true, info.isSymbolicLink==false, (info.fileSize ?? .max)<=1024*1024,
+              let file=try? String(contentsOf:url,encoding:.utf8).replacingOccurrences(of:"\r\n",with:"\n"),
+              file.hasPrefix("---\n"), let end=file.range(of:"\n---\n"),
+              !normalized(String(text[newline...])).isEmpty,
+              normalized(String(file[end.upperBound...])).utf8.elementsEqual(normalized(String(text[newline...])).utf8)
+        else {return nil}
+        let headers=file[..<end.lowerBound].split(separator:"\n")
+        let names=headers.filter{$0.hasPrefix("name:")}
+        let versions=headers.filter{$0.hasPrefix("version:")}
+        guard names.count==1,normalized(String(names[0].dropFirst(5)))==skill,versions.count==1 else {return nil}
+        let version=normalized(String(versions[0].dropFirst(8)))
+        return version.range(of:#"^[0-9]{1,6}(\.[0-9]{1,6}){1,3}([-+][A-Za-z0-9.-]{1,32})?$"#,options:.regularExpression) == nil ? nil : version
+    }
+
+    // WorkBuddy sometimes puts a large MCP result in this session's own
+    // tool-results directory. Never open a path supplied by the model. Only
+    // the exact receipt for a completed call can name a single local result.
+    static func savedResult(_ text:String, project:URL, session:String, start:Int64, end:Int64) -> Row? {
+        let message=" characters) exceeds maximum allowed tokens. Output has been saved to "
+        let head="Error: result ("
+        guard end>=start, start>0, UUID(uuidString:session) != nil, text.utf8.count<16384,
+              text.hasPrefix(head), let first=text.split(separator:"\n",maxSplits:2).first,
+              let split=first.range(of:message), split.lowerBound>=first.index(first.startIndex,offsetBy:head.count),
+              first.last==".", text.hasPrefix(String(first)+"\nFormat: Plain text\n") else {return nil}
+        let count=String(first[..<split.lowerBound].dropFirst(head.count))
+        guard count.range(of:#"^(?:[1-9][0-9]{0,7}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})$"#,options:.regularExpression) != nil,
+              let expected=Int(count.replacingOccurrences(of:",",with:"")),expected<=8*1024*1024 else {return nil}
+        let path=String(first[split.upperBound...].dropLast())
+        let file=String(path.split(separator:"/").last ?? "")
+        let prefix="mcp-minishop-connector-CommApiCall-"
+        guard file.range(of:#"^mcp-minishop-connector-CommApiCall-[0-9]{13}-[a-f0-9]{6}\.txt$"#,options:.regularExpression) != nil,
+              let stamp=Int64(file.dropFirst(prefix.count).prefix(13)),stamp>=start,stamp<=end,
+              [project,project.standardizedFileURL].contains(where:{
+                $0.appendingPathComponent(session).appendingPathComponent("tool-results").appendingPathComponent(file).path==path
+              }) else {return nil}
+        let flags=O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK
+        let homeFD=open(project.path,flags|O_DIRECTORY)
+        guard homeFD>=0 else {return nil}
+        defer {close(homeFD)}
+        let taskFD=openat(homeFD,session,flags|O_DIRECTORY)
+        guard taskFD>=0 else {return nil}
+        defer {close(taskFD)}
+        let folderFD=openat(taskFD,"tool-results",flags|O_DIRECTORY)
+        guard folderFD>=0 else {return nil}
+        defer {close(folderFD)}
+        let fd=openat(folderFD,file,flags)
+        guard fd>=0 else {return nil}
+        let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer {try? handle.close()}
+        var fileInfo=stat()
+        guard fstat(fd,&fileInfo)==0, fileInfo.st_mode & S_IFMT == S_IFREG,
+              fileInfo.st_uid==geteuid(),fileInfo.st_nlink==1,
+              fileInfo.st_size>0,fileInfo.st_size<=8*1024*1024,
+              let bytes=try? handle.read(upToCount:Int(fileInfo.st_size)+1),
+              bytes.count==fileInfo.st_size,let body=String(data:bytes,encoding:.utf8),
+              body.utf16.count==expected,let envelope=object(body),
+              object(envelope["resp_data"]) != nil else {return nil}
+        return envelope
+    }
+
     private struct Call {
         var label: String
         var start: Int64?
         var finish: Int64?
         var skill: String?
         var status = "running"
-        var businessCode: String?
+        var api: Row?
+        var extra = Row()
+        var received = false
         var writeSuspected = false
     }
 
@@ -396,6 +653,15 @@ enum Trace {
         var statsFallback: Row = [:]
         var calls: [String: Call] = [:]
         var order: [String] = []
+        var unmatched = Set<String>()
+        var partialSkills = false
+        var skillStarts = [String:Int64]()
+        var incompleteTools = false
+        var indirectAPI = false
+        var hasDelegation = false
+        private var delegations=[String:(request:String,agent:String,prompt:String)]()
+        var skillEvents = [Row]()
+        var notices = [Row]()
         var responseModels: [String] = []
         private var limited = false
         private var retryMs: Int64 = 0
@@ -432,7 +698,102 @@ enum Trace {
             }
         }
 
-        init(id: String, sent: Int64) { self.id = id; self.sent = sent }
+        let root: URL
+        let snapshot:String?
+        let project:URL
+        init(id: String, sent: Int64, snapshot:String?, project:URL) {
+            self.id = id; self.sent = sent; self.snapshot=snapshot; self.project=project
+            self.root=project.deletingLastPathComponent().deletingLastPathComponent()
+        }
+
+        // Open only this parent session's own single-link agent logs. Neither
+        // the parent tool arguments nor the returned text may specify a path.
+        private func childRows(_ store:String, directory:Int32) -> [Row]? {
+            let fd=openat(directory,store+".jsonl",O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW)
+            guard fd>=0 else {return nil}
+            let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+            defer {try? handle.close()}
+            var info=stat()
+            guard fstat(fd,&info)==0,info.st_mode & S_IFMT == S_IFREG,info.st_uid==geteuid(),
+                  info.st_nlink==1,info.st_size>0,info.st_size<=64*1024*1024,
+                  let bytes=try? handle.read(upToCount:Int(info.st_size)+1),bytes.count==info.st_size else {return nil}
+            var rows=[Row]()
+            for line in bytes.split(separator:10) {
+                guard let row=try? JSONSerialization.jsonObject(with:line) as? Row else {
+                    if line.endIndex==bytes.endIndex && bytes.last != 10 {break}
+                    return nil
+                }
+                rows.append(row)
+            }
+            return rows
+        }
+
+        // Bind by the original request, exact delegated text, agent type and
+        // the child's own store/session metadata. Child prose, follow-up turns
+        // and model timing never replace the parent answer or its timestamps.
+        func absorbChildren(rootRequest:String?,until:Int64?) {
+            guard hasDelegation,let rootRequest,!rootRequest.isEmpty,!delegations.isEmpty else {return}
+            let flags=O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW
+            let homeFD=open(project.path,flags)
+            guard homeFD>=0 else {return}
+            defer {close(homeFD)}
+            let taskFD=openat(homeFD,id,flags)
+            guard taskFD>=0 else {return}
+            defer {close(taskFD)}
+            let folderFD=openat(taskFD,"subagents",flags)
+            guard folderFD>=0 else {return}
+            defer {close(folderFD)}
+            let dir=project.appendingPathComponent(id).appendingPathComponent("subagents")
+            guard let names=try? files.contentsOfDirectory(atPath:dir.path),names.count<=512 else {return}
+            var found=[(parent:String,request:String,turn:Turn)]()
+            for name in names.sorted() where name.hasPrefix("agent-") && name.hasSuffix(".jsonl") {
+                let store=String(name.dropLast(6))
+                let token=String(store.dropFirst(6))
+                guard UUID(uuidString:token)?.uuidString==token.uppercased(),
+                      let rows=childRows(store,directory:folderFD),let header=rows.first,
+                      header["type"] as? String=="message",header["role"] as? String=="user",
+                      let sid=header["sessionId"] as? String,UUID(uuidString:sid)?.uuidString==sid.uppercased(),
+                      sid.lowercased() != id.lowercased(),let at=time(header["timestamp"]),at>=sent,at<=(until ?? .max),
+                      let meta=header["providerData"] as? Row,meta["rootRequestId"] as? String==rootRequest,
+                      let request=meta["conversationRequestId"] as? String,!request.isEmpty,request != rootRequest,
+                      let agent=meta["agent"] as? String,
+                      rows.contains(where:{$0["type"] as? String=="session-meta" && $0["sessionId"] as? String==sid && $0["storeId"] as? String==store})
+                else {continue}
+                let candidates=delegations.filter { _,v in
+                    v.request==rootRequest && v.agent==agent && matches(header,v.prompt)
+                }
+                guard candidates.count==1,let parent=candidates.first?.key else {continue}
+                let child=Turn(id:sid,sent:at,snapshot:snapshot,project:project)
+                for row in rows.dropFirst() {
+                    let type=row["type"] as? String
+                    if type=="acp-terminal-state" || (type=="message" && row["role"] as? String=="user") {break}
+                    guard type=="function_call" || type=="function_call_result" else {continue}
+                    guard row["sessionId"] as? String==sid,let provider=row["providerData"] as? Row,
+                          provider["isSubAgent"] as? Bool==true,
+                          provider["conversationRequestId"] as? String==request,
+                          provider["rootRequestId"]==nil || provider["rootRequestId"] as? String==rootRequest,
+                          let ms=time(row["timestamp"]),ms>=at,ms<=(until ?? .max),
+                          let key=Evidence.scalar(row["callId"]),!key.isEmpty else {continue}
+                    child.consume(row,provider)
+                }
+                found.append((parent,request,child))
+            }
+            var copies=[String:Int]()
+            for item in found {for key in item.turn.order {copies[key,default:0]+=1}}
+            for item in found {
+                let child=item.turn
+                guard found.filter({$0.parent==item.parent || $0.request==item.request || $0.turn.id==child.id}).count==1 else {continue}
+                for key in child.order {
+                    guard var call=child.calls[key],calls[key]==nil,copies[key]==1 else {continue}
+                    call.extra["parentCallID"]=Evidence.alias("调用",item.parent)
+                    calls[key]=call
+                    order.append(key)
+                }
+                indirectAPI = indirectAPI || child.indirectAPI
+                limited = limited || child.limited
+                retryMs = max(retryMs,child.retryMs)
+            }
+        }
 
         func consume(_ row: Row, _ provider: Row) {
             let timestamp = time(row["timestamp"])
@@ -454,44 +815,169 @@ enum Trace {
                 if first == nil { first = timestamp }
                 lastReply = visible
             }
-            guard let key = row["callId"] as? String else { return }
+            if type == "skill_execution" || type == "skill-execution" {
+                if let skill = identifier(row["skill"] ?? row["name"]),
+                   let key = Evidence.alias("执行",row["executionId"] ?? row["id"]) {
+                    let state = status(row["status"])
+                    var entry: Row = ["kind":"skill","name":skill,"id":key,"status":state,"source":"明确执行记录"]
+                    if let supplied = time(row["startedAt"]) { skillStarts[key] = supplied }
+                    else if state == "running", skillStarts[key] == nil { skillStarts[key] = timestamp }
+                    entry["at"] = skillStarts[key]
+                    if let ms = time(row["durationMs"]) { entry["ms"] = ms }
+                    else if let at = skillStarts[key], let end = time(row["endedAt"]) ?? timestamp,
+                            end >= at, ["done","failed"].contains(state) { entry["ms"] = end - at }
+                    entry["sourceSkill"] = identifier(row["sourceSkill"])
+                    entry["version"] = identifier(row["version"])
+                    entry["errorCode"] = Evidence.code(row["errorCode"])
+                    entry["error"] = Evidence.diagnostic(row["errorMessage"])
+                    if let index = skillEvents.firstIndex(where:{ $0["id"] as? String == key }) {
+                        skillEvents[index].merge(entry) { _,new in new }
+                    } else { skillEvents.append(entry) }
+                } else { partialSkills = true }
+            }
+            if ["error","acp-error","model-error","request-error"].contains(type ?? "") {
+                let err = object(row["error"] ?? provider["error"]) ?? [:]
+                var entry: Row = ["kind":"notice","name":"请求异常","status":"failed"]
+                entry["at"] = timestamp
+                entry["errorCode"] = Evidence.code(err["code"] ?? row["errorCode"] ?? provider["errorCode"] ?? err["statusCode"])
+                entry["error"] = Evidence.diagnostic(err["message"] ?? row["errorMessage"] ?? provider["errorMessage"])
+                notices.append(entry)
+            }
+            guard type == "function_call" || type == "function_call_result" else { return }
+            var key = Evidence.scalar(row["callId"]) ?? ""
+            if key.isEmpty {
+                incompleteTools = true
+                guard type == "function_call" else { return }
+                // Count a visible start, never infer which unkeyed return belongs to it.
+                key = "\u{0}unpaired-" + String(order.count)
+            }
             if type == "function_call" {
-                // A note followed by more work is not the final answer.
+                // Summary and transcript describe one invocation. Never pair by proximity.
+                if let existing = calls[key] {
+                    if existing.start != timestamp { incompleteTools = true }
+                    return
+                }
                 lastReply = ""
                 var label = identifier(row["name"]) ?? "工具"
                 let args = object(row["arguments"]) ?? [:]
                 if label == "DeferExecuteTool" { label = identifier(args["toolName"]) ?? label }
+                if label == "DeferExecuteTool" || label == "工具" { incompleteTools = true }
                 let params = object(args["params"]) ?? args
+                if label=="Agent" {
+                    hasDelegation=true
+                    if let prompt=params["prompt"] as? String,!normalized(prompt).isEmpty,
+                       let agent=params["subagent_type"] as? String,!agent.isEmpty,
+                       let request=provider["conversationRequestId"] as? String,!request.isEmpty,
+                       Evidence.scalar(row["callId"])==key {
+                        delegations[key]=(request,agent,prompt)
+                    }
+                }
                 let skill = label == "Skill" ? identifier(params["skill"]) : nil
-                if let skill { label += " · \(skill)" }
-                let suspect = businessCall(label) && !readPaths.contains(params["cgi_path"] as? String ?? "")
-                if businessCall(label),
-                   let path = params["cgi_path"] as? String,
-                   path.range(of: #"^/[A-Za-z0-9_/-]{1,120}$"#,options: .regularExpression) != nil,
-                   clean(path) == path {
-                    label += " · \(path)"
+                var call = Call(label:label, start:timestamp, skill:skill)
+                call.extra["toolName"] = label
+                // A shell task can issue many connector requests without a
+                // separate start/receipt per API. Never infer counts from code.
+                if ["Bash","Shell","ExecuteCommand","RunCommand"].contains(label),
+                   let cmd=params["command"] as? String,
+                   (cmd.contains("CommApiCall") || cmd.contains("cgi_path") && cmd.contains("minishop")),
+                   (cmd.contains("tools/call") || cmd.contains("call_tool(") || cmd.contains("callTool(")) {
+                    indirectAPI=true
+                    call.extra["indirectAPI"]=true
                 }
-                if calls[key] == nil { order.append(key) }
-                calls[key] = Call(label: label, start: timestamp, skill: skill, writeSuspected: suspect)
-            } else if type == "function_call_result", var call = calls[key] {
-                call.finish = timestamp
-                call.status = status(row["status"])
-                if connector(call.label) != nil || call.label.hasPrefix("CommApiCall") {
-                    call.businessCode = failureCode(row["output"])
-                    let wrapper = row["output"] as? Row
-                    let text = wrapper?["text"] as? String ?? ""
-                    if let wrapper, wrapper["isError"] as? Bool == true || call.status == "failed" {
-                        throttle(wrapper, host:false)
-                        if text.hasPrefix("An error occurred while running the tool") || text.hasPrefix("HTTP ") {
-                            throttle(["errorMessage":text],host:false)
-                        }
-                    }
-                    if call.businessCode != nil || wrapper?["isError"] as? Bool == true ||
-                        text.hasPrefix("An error occurred while running the tool") {
-                        call.status = "failed"
-                    }
+                call.extra["connector"] = connector(label)
+                call.extra["sourceSkill"] = identifier(provider["sourceSkill"] ?? row["sourceSkill"])
+                call.extra["requestID"] = Evidence.alias("请求", provider["modelRequestId"] ?? row["modelRequestId"])
+                call.extra["executionID"] = Evidence.alias("执行",provider["skillExecutionId"] ?? row["skillExecutionId"])
+                call.extra["retryOf"] = Evidence.alias("调用", row["retryOf"] ?? provider["retryOf"])
+                if let skill {
+                    call.label += " · " + skill
+                    call.extra["skill"] = skill
+                    call.extra["parameters"] = "Skill=" + skill
+                    call.extra["requestedVersion"] = identifier(params["version"])
                 }
+                if businessCall(label) {
+                    var api = Evidence.arguments(params)
+                    let path = params["cgi_path"] as? String ?? ""
+                    call.writeSuspected = !readPaths.contains(path)
+                    api["status"] = "unknown"
+                    api["reason"] = "未取得业务回执"
+                    api["connector"] = connector(label) ?? "连接器未识别"
+                    if path.range(of:#"^/[A-Za-z0-9_/-]{1,160}$"#,options:.regularExpression) != nil, clean(path) == path {
+                        call.label += " · " + path
+                        api["path"] = path
+                    }
+                    call.api = api
+                } else if label.hasSuffix("GetApiInfo") || label.hasSuffix("GetApiList") {
+                    call.extra["parameters"] = Evidence.diagnostic(params["cgi_path"] ?? params["keyword"])
+                }
+                order.append(key)
                 calls[key] = call
+            } else if var call = calls[key] {
+                let wrapper = object(row["output"]) ?? [:]
+                let text = wrapper["text"] as? String ?? ""
+                let transport = object(row["error"]) ?? object(wrapper["error"]) ?? [:]
+                let issue = !transport.isEmpty || wrapper["isError"] as? Bool == true || text.hasPrefix("An error occurred while running the tool")
+                let reported = issue ? "failed" : status(row["status"])
+                if let skill=call.skill,reported=="done",let snapshot,
+                   let version=loadedVersion(text,skill:skill,root:root,snapshot:snapshot) {
+                    if let previous=call.extra["version"] as? String,previous != version {
+                        call.extra["version"]=nil
+                        call.extra["versionSource"]="回执版本冲突"
+                    } else if call.extra["versionSource"] as? String != "回执版本冲突" {
+                        call.extra["version"]=version
+                        call.extra["versionSource"]="回执正文与运行快照一致"
+                    }
+                }
+                if call.finish == nil || !call.received { call.finish = timestamp }
+                if reported != "unknown" || !call.received { call.status = reported }
+                call.extra["httpStatus"] = Evidence.code(row["httpStatus"] ?? wrapper["httpStatus"] ?? transport["statusCode"])
+                let connectorCode = Evidence.code(wrapper["error_code"] ?? wrapper["code"])
+                call.extra["errorCode"] = Evidence.code(row["errorCode"] ?? transport["code"]) ?? (call.api == nil ? connectorCode : nil)
+                if issue || call.api == nil || wrapper["resp_data"] != nil { call.extra["connectorCode"] = connectorCode }
+                if call.api == nil && (call.label.hasSuffix("GetApiInfo") || call.label.hasSuffix("GetApiList")) {
+                    call.extra["response"] = Evidence.catalog(wrapper)
+                }
+                if issue || call.status == "failed" {
+                    call.extra["error"] = Evidence.diagnostic(transport["message"] ?? row["errorMessage"] ?? wrapper["errorMessage"])
+                    throttle(wrapper, host:false)
+                    if text.hasPrefix("An error occurred while running the tool") || text.hasPrefix("HTTP ") {
+                        throttle(["errorMessage":text],host:false)
+                    }
+                }
+                if var api = call.api {
+                    let path=api["path"] as? String
+                    var receipt = Evidence.receipt(row["output"], path:path)
+                    if text.hasPrefix("Error: result ("),text.contains("Output has been saved to ") {
+                        if reported=="done",wrapper["type"] as? String=="text",
+                           call.extra["toolName"] as? String=="mcp__minishop-connector__CommApiCall",
+                           let start=call.start,let end=timestamp,let path,
+                           let saved=savedResult(text,project:project,session:id,start:start,end:end) {
+                            receipt=Evidence.receipt(saved,path:path)
+                            receipt["receiptSource"]="本次会话的工具返回文件"
+                        } else if receipt["status"] as? String=="unknown" {
+                            receipt["reason"]="返回过大，未能核实本次调用的返回文件"
+                        }
+                    } else if text.hasPrefix("MCP response is too large."),receipt["status"] as? String=="unknown" {
+                        receipt["reason"]="返回过大，客户端未提供可核实的业务回执"
+                    }
+                    let old = api["status"] as? String, new = receipt["status"] as? String
+                    if call.received && old != "unknown" && new != "unknown" &&
+                        (old != new || api["code"] as? String != receipt["code"] as? String) {
+                        let codes = [api["code"] as? String, receipt["code"] as? String].compactMap { $0 }
+                        api["status"] = "unknown"
+                        api["codes"] = codes
+                        api["reason"] = "同次调用有冲突回执" + (codes.isEmpty ? "" : " · " + codes.joined(separator:" / "))
+                        api["conflict"] = true
+                        api["code"] = nil
+                    } else if api["conflict"] == nil && (old == "unknown" || new != "unknown") {
+                        api.merge(receipt) { _,next in next }
+                    }
+                    call.api = api
+                }
+                call.received = true
+                calls[key] = call
+            } else {
+                unmatched.insert(key)
             }
         }
 
@@ -513,7 +999,7 @@ enum Trace {
             var output: Row = ["session":id, "startedAt":start, "state":"running"]
             let answer = terminal.isEmpty ? "" : clean(lastReply)
             if !answer.isEmpty { output["answer"] = answer }
-            if let first, first >= start { output["firstMs"] = first-start }
+            if let first, first >= start, end == nil || first <= end! { output["firstMs"] = first-start }
             if let end, end >= start { output["totalMs"] = end-start }
             throttle(terminal); throttle(provider); throttle(stats)
             for request in stats["modelRequests"] as? [Row] ?? [] { throttle(request) }
@@ -553,58 +1039,143 @@ enum Trace {
                 output["state"] = "waiting"
             }
 
+            output["evidenceVersion"] = 1
+            output["questionAt"] = sent
+            output["endedAt"] = end
+            output["finishReason"] = identifier(reason.isEmpty ? finish : reason)
+            output["firstAt"] = first
+            output["requestID"] = Evidence.alias("轮次",stats["requestId"])
+            let failedInfo = object(provider["error"]) ?? object(terminal["error"]) ?? [:]
+            output["errorCode"] = Evidence.code(failedInfo["code"] ?? provider["errorCode"] ?? terminal["errorCode"])
+            if output["state"] as? String == "failed" {
+                output["errorDetail"] = Evidence.diagnostic(failedInfo["message"] ?? provider["errorMessage"] ?? terminal["errorMessage"])
+            }
             var skills = [String](), connectors = [String](), models = [String](), events = [Row]()
             var modelRanges = [(Int64, Int64)](), toolRanges = [(Int64, Int64)]()
             var waits = [(Int64, Int64)]()
             var recorded = Set<String>()
             var writeSuspected = false
-            func add(_ kind: String, _ label: String, _ at: Int64?, _ duration: Int64?, _ state: String, _ call: Call? = nil) {
-                let resolved = call?.status == "failed" ? "failed" : state
-                var item: Row = ["kind":kind,"name":label,"status":resolved]
-                if let code = call?.businessCode { item["businessCode"] = code }
-                if kind == "tool" && (call?.writeSuspected ?? businessCall(label)) {
-                    item["writeSuspected"] = true
-                    writeSuspected = true
-                }
-                if let skill = call?.skill, resolved == "done", !skills.contains(skill) { skills.append(skill) }
-                if kind == "tool", let id = connector(label), !connectors.contains(id) { connectors.append(id) }
-                if let duration { item["ms"] = duration }
+            let tools = stats["tools"] as? [Row]
+            var complete = !terminal.isEmpty && tools != nil && unmatched.isEmpty && !incompleteTools && !hasDelegation
+            let unkeyed = order.filter { $0.hasPrefix("\u{0}unpaired-") }
+            var omittedSummaries = 0
+            func add(_ input: Row, at: Int64?, ms: Int64?) {
+                var event = input
+                event["sequence"] = events.count + 1
+                if let at { event["at"] = at }
+                if let ms { event["ms"] = ms }
                 if let at, at >= start {
-                    item["offsetMs"] = at-start
-                    if let duration {
-                        if kind == "model" { modelRanges.append((at,at+duration)) }
-                        else { toolRanges.append((at,at+duration)) }
+                    event["offsetMs"] = at-start
+                    if let ms {
+                        let range = (at,at+ms)
+                        if event["kind"] as? String == "model" { modelRanges.append(range) }
+                        if event["kind"] as? String == "tool" { toolRanges.append(range) }
+                        if event["kind"] as? String == "wait" { waits.append(range) }
                     }
                 }
-                events.append(item)
+                events.append(event)
             }
-            for tool in stats["tools"] as? [Row] ?? [] {
-                let key = tool["toolCallId"] as? String ?? ""
+            func addTool(_ key:String, _ summary:Row, _ call:Call?) {
+                let label = call?.label ?? identifier(summary["toolName"]) ?? "工具"
+                var event = call?.extra ?? [:]
+                var state = status(summary["status"])
+                if state == "unknown" || call?.status == "failed" || call?.status == "waiting" { state = call?.status ?? state }
+                if state == "running" && !terminal.isEmpty { state = "unknown" }
+                event["kind"] = "tool"
+                if let execution = event["executionID"] as? String,
+                   let linked = skillEvents.first(where:{ $0["id"] as? String == execution }) {
+                    event["sourceSkill"] = linked["name"]
+                }
+                event["name"] = label
+                event["id"] = Evidence.alias("调用",key)
+                event["status"] = state
+                event["source"] = call == nil ? "首轮统计" : (summary.isEmpty ? "调用记录" : "调用记录与首轮统计")
+                if event["parentCallID"] != nil {
+                    event["source"]=summary.isEmpty ? "子任务调用记录" : "子任务调用记录与首轮统计"
+                }
+                if let api = call?.api {
+                    event["api"] = api
+                    event["businessCode"] = api["code"]
+                } else if businessCall(label) {
+                    event["api"] = ["status":"unknown","reason":"只有发起记录","connector":connector(label) ?? "连接器未识别"]
+                }
+                if call?.writeSuspected ?? businessCall(label) {
+                    event["writeSuspected"] = true
+                    writeSuspected = true
+                }
+                if let skill = call?.skill, state == "done" {
+                    event["response"] = "已加载 " + skill
+                    if !skills.contains(skill) { skills.append(skill) }
+                }
+                if let id = connector(label), !connectors.contains(id) { connectors.append(id) }
+                let at = time(summary["startedAt"]) ?? call?.start
+                var duration = time(summary["durationMs"])
+                if duration == nil, let a = call?.start, let b = call?.finish, b >= a { duration = b-a }
+                // JSONL flush timestamps can arrive in reverse order. A separate,
+                // measured nonnegative duration in the first-turn summary is valid.
+                if let a = call?.start, let b = call?.finish, b < a {
+                    event["clockNote"] = duration == nil ? "时间倒置，未取得耗时" : "写入时刻倒置，耗时取自首轮统计"
+                }
+                event["receiptAt"] = call?.finish
+                add(event,at:at,ms:duration)
+            }
+            for tool in tools ?? [] {
+                var key = Evidence.scalar(tool["toolCallId"]) ?? ""
+                if key.isEmpty {
+                    complete = false
+                    if !calls.isEmpty { omittedSummaries += 1; continue }
+                    key = "\u{0}summary-" + String(events.count)
+                } else if !recorded.insert(key).inserted { continue }
+                if calls[key] == nil && !unkeyed.isEmpty { omittedSummaries += 1; continue }
                 let call = calls[key]
-                if !key.isEmpty && !recorded.insert(key).inserted { continue }
-                let label = call?.label ?? identifier(tool["toolName"]) ?? "工具"
-                let recordedStatus = status(tool["status"])
-                let state = recordedStatus == "unknown" ? call?.status ?? "unknown" : recordedStatus
-                add("tool",label,time(tool["startedAt"]),time(tool["durationMs"]),state,call)
+                if call == nil && (tool["toolName"] == nil || tool["toolName"] as? String == "DeferExecuteTool") { complete = false }
+                addTool(key,tool,call)
             }
             for key in order where !recorded.contains(key) {
-                guard let call = calls[key] else { continue }
-                var duration: Int64?
-                if let a = call.start, let b = call.finish, b >= a { duration = b-a }
-                add("tool", call.label, call.start, duration, call.status, call)
+                complete = false
+                if let call = calls[key] { addTool(key,[:],call) }
             }
+            var modelIDs = Set<String>()
             for model in stats["modelRequests"] as? [Row] ?? [] {
                 let reported = name(model["model"])
                 if let reported, reported != "auto", !models.contains(reported) { models.append(reported) }
                 let label = reported == "auto" ? "自动选择" : reported ?? "模型请求"
-                let elapsed = time(model["elapsedMs"])
-                add("model",label,time(model["startedAt"]),elapsed,status(model["status"] ?? (elapsed == nil ? "unknown" : "completed")))
+                let modelID = Evidence.alias("请求",model["modelRequestId"])
+                if let modelID, !modelIDs.insert(modelID).inserted { continue }
+                let error = object(model["error"]) ?? [:]
+                var event: Row = ["kind":"model","name":label,"source":"首轮模型统计",
+                                  "status":error.isEmpty ? status(model["status"]) : "failed"]
+                event["id"] = modelID ?? "model-" + String(events.filter { $0["kind"] as? String == "model" }.count+1)
+                event["errorCode"] = Evidence.code(error["code"] ?? model["errorCode"] ?? error["statusCode"])
+                event["error"] = Evidence.diagnostic(error["message"] ?? model["errorMessage"])
+                for key in ["inputTokens","outputTokens","ttftMs","cacheReadTokens","cacheWriteTokens"] {
+                    event[key] = time(model[key])
+                }
+                add(event,at:time(model["startedAt"]),ms:time(model["elapsedMs"]))
             }
             for phase in stats["phases"] as? [Row] ?? [] {
-                guard let label = phase["name"] as? String, ["user_wait","approval_wait","cli.run.user_wait","cli.run.approval_wait"].contains(label),
-                      let at = time(phase["startedAt"]), let ms = time(phase["durationMs"]) else { continue }
-                waits.append((at,at+ms))
+                guard let label = phase["name"] as? String, ["user_wait","approval_wait","cli.run.user_wait","cli.run.approval_wait"].contains(label) else { continue }
+                add(["kind":"wait","name":label.contains("approval") ? "等待审批" : "等待本人",
+                     "status":status(phase["status"])],at:time(phase["startedAt"]),ms:time(phase["durationMs"]))
             }
+            for event in skillEvents + notices {
+                add(event,at:event["at"] as? Int64,ms:event["ms"] as? Int64)
+            }
+            output["coverage"] = ["model":!hasDelegation && !terminal.isEmpty && stats["modelRequests"] as? [Row] != nil,
+                                  "tool":complete,"api":complete && !indirectAPI,"skillLoad":complete,
+                                  "skill":!hasDelegation && !terminal.isEmpty && !partialSkills && stats["skillExecutionsComplete"] as? Bool == true]
+            if omittedSummaries > 0 { output["unverifiedStarts"] = omittedSummaries }
+            if !complete && !terminal.isEmpty { output["gap"] = "发起明细与首轮统计无法完整核对" }
+            if indirectAPI {
+                output["gap"]="检测到脚本中有电商接口调用逻辑，缺少独立发起和回执，接口统计仅含可逐次核对的调用。"
+            }
+            if hasDelegation {
+                output["hasSubtasks"]=true
+                let note="本题有子任务。仅计入能与原委派逐次核实的调用，子任务总量无法独立核全。"
+                output["gap"]=(indirectAPI ? (output["gap"] as? String ?? "") : "")+note
+            }
+            if !unmatched.isEmpty { output["unpaired"] = unmatched.count }
+            if !unkeyed.isEmpty { output["unkeyed"] = unkeyed.count }
             if !responseModels.isEmpty { output["responseModel"] = responseModels.joined(separator:" / ") }
             if !models.isEmpty { output["model"] = models.joined(separator:" / ") }
             else { output["model"] = output["responseModel"] }

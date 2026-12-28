@@ -11,6 +11,15 @@ enum Importer {
     private static let titles = ["title","case_name","name","任务名称","标题","用例名称","模板名称","测试名称","题目名称","用例编号","题号","id"]
     private static let answers = ["expected","expected_answer","reference","reference_answer","answer","参考答案","标准答案","预期答案","预期结果","预期表现","期望输出","预期输出"]
     private static let modes = ["mode","work_mode","工作模式","模式"]
+    private static let intents = ["intent","intent_tags","意图标签","意图","商家意图","标签"]
+    private static let merchants = ["merchant_id","merchant","商家标识","商家ID","来源商家","商家","商家id"]
+    private static let stores = ["shop_id","store_id","shop","store","店铺标识","店铺id","店铺","来源店铺"]
+    private static let contextFields = [
+        ("context",["上下文","context"]), ("askedAt",["提问日期","提问时间","asked_at"]),
+        ("timezone",["时区","timezone"]), ("period",["时间范围","period","time_range"]),
+        ("subject",["对象","subject","object"]), ("metric",["指标","指标名称","metric"]),
+        ("filters",["筛选条件","filters","filter"]), ("unit",["单位","unit"])
+    ]
     private typealias Record = [String:Any]
 
     static func read(_ url: URL) throws -> [[String:Any]] {
@@ -71,6 +80,7 @@ enum Importer {
         for (k,v) in raw ?? [:] {
             let name = key(k)
             if obj[name] != nil && questions.contains(name) { problem = "问题列重复，请只保留一列。" }
+            if obj[name] != nil && modes.contains(name) { problem = "工作模式列重复，请只保留一列。" }
             obj[name] = v
         }
         func value(_ aliases:[String]) -> String {
@@ -85,7 +95,14 @@ enum Importer {
         }
         let title = value(titles)
         var expected = value(answers)
-        var mode = value(modes)
+        let modeFields = modes.compactMap { obj[$0] } + [(obj["setup"] as? Record)?["mode"]].compactMap { $0 }
+        let requested = Set(modeFields.compactMap { ($0 as? String).map(clean) }.filter { !$0.isEmpty })
+        if problem.isEmpty, modeFields.contains(where: { !($0 is String) && !($0 is NSNull) }) {
+            problem = "工作模式请填写模式名称或留空。"
+        } else if problem.isEmpty, requested.count > 1 {
+            problem = "同一题指定了不同的工作模式，请只保留一种。"
+        }
+        let mode = requested.count == 1 ? (requested.first ?? "") : ""
         if let turns = obj["turns"] ?? obj["messages"] {
             if let list = turns as? [String], list.count == 1, question.isEmpty {
                 question = clean(list[0])
@@ -93,10 +110,10 @@ enum Importer {
                 problem = "多轮或复合对话暂不支持，请拆成独立问题。"
             }
         }
-        if let setup = obj["setup"] as? Record, mode.isEmpty { mode = clean(setup["mode"] as? String ?? "") }
         if let rubric = obj["rubric"] as? Record, expected.isEmpty { expected = clean(rubric["expect"] as? String ?? "") }
         if problem.isEmpty {
-            if raw == nil { problem = "此行不是有效的 JSON 对象。" }
+            if Evidence.redact(question) != question { problem = "问题包含凭据，请脱敏后重新导入。" }
+            else if raw == nil { problem = "此行不是有效的 JSON 对象。" }
             else if question.isEmpty { problem = "缺少问题或问题不是文本。" }
             else if question.count > 16000 || expected.count > 32000 || title.count > 500 || mode.count > 200 { problem = "内容过长，请缩短或分拆此题。" }
             else if value(["层级","level"]) == "L6" && obj["商家输入"] != nil { problem = "多轮对话暂不支持，请拆成独立问题。" }
@@ -111,7 +128,7 @@ enum Importer {
         let display = title.isEmpty ? String(question.prefix(36)).replacingOccurrences(of: "\n", with: " ") : title
         var assessment: (kind:String, reason:String) = problem.isEmpty ? classify(question) : ("uncertain", problem)
         // Metadata may increase concern, never give an ambiguous prompt permission to run.
-        for name in ["意图", "intent", "risk", "风险"] where problem.isEmpty && assessment.kind != "write" {
+        for name in intents + ["risk", "风险"] where problem.isEmpty && assessment.kind != "write" {
             guard let metadata = obj[name] else { continue }
             let intent = clean(String(describing: metadata))
             if classify(intent).kind == "write" || matches(intent.lowercased(), #"写|办理|变更|^write$"#) {
@@ -120,9 +137,29 @@ enum Importer {
                 assessment = ("uncertain", "题集标注需要核对，本题不自动发送。")
             }
         }
-        return ["row":position, "title":display.isEmpty ? position : display, "question":question,
-                "expected":expected, "mode":mode, "issue":problem, "kind":assessment.kind, "reason":assessment.reason,
-                "risk":problem.isEmpty && assessment.kind != "read" ? assessment.reason : ""]
+        var row: Record = ["row":Evidence.scrub(position), "title":Evidence.redact(display.isEmpty ? position : display),
+                           "question":Evidence.redact(question), "expected":Evidence.redact(expected),
+                           "mode":Evidence.redact(mode), "issue":problem, "kind":assessment.kind,
+                           "reason":assessment.reason, "risk":problem.isEmpty && assessment.kind != "read" ? assessment.reason : ""]
+        let info = contextFields.reduce(into:[String:String]()) { note, pair in
+            if let v = pair.1.compactMap({ Evidence.scalar(obj[$0]) }).first {
+                note[pair.0] = String(Evidence.scrub(v).prefix(400))
+            }
+        }
+        if !info.isEmpty { row["context"] = info }
+        var labels = [String]()
+        for key in intents {
+            let tags = (obj[key] as? [String]) ?? [obj[key] as? String ?? ""]
+            for part in tags.flatMap({ $0.components(separatedBy:CharacterSet(charactersIn:"|,，、;；")) }) {
+                let tag = String(Evidence.scrub(clean(part)).prefix(60))
+                if !tag.isEmpty && !labels.contains(tag) && labels.count < 16 { labels.append(tag) }
+            }
+        }
+        if !labels.isEmpty { row["intents"] = labels }
+        row["merchant"] = Evidence.alias("商家",merchants.compactMap { Evidence.scalar(obj[$0]) }.first)
+        row["store"] = Evidence.alias("来源店铺",stores.compactMap { Evidence.scalar(obj[$0]) }.first)
+        if let inputs = obj["input_files"] as? [Any], !inputs.isEmpty { row["attachments"] = "未提供附件" }
+        return row
     }
 
     /// Recheck the exact prompt at dispatch. A read classification never authorizes a write.
@@ -184,6 +221,9 @@ enum Importer {
             }
             clause = clause.replacingOccurrences(of: #"(看|列出|比较|计算)(一下)?调整前后"#, with: "$1前后", options: .regularExpression)
                 .replacingOccurrences(of: "只改标题的预览", with: "标题预览")
+            // In a metric name the verb is a noun. Leave any following operation intact.
+            clause = clause.replacingOccurrences(of: #"商品点击(人数|次数|率|转化率)"#, with:"商品访问$1", options:.regularExpression)
+                .replacingOccurrences(of: #"(?<!实际|直接|帮我|立即)下单(人数|笔数|转化率)"#, with:"订单$1", options:.regularExpression)
             review.append(clause)
         }
         text = review.joined(separator:",")
@@ -226,13 +266,15 @@ enum Importer {
         }
         let questionNames = header.values.filter(questions.contains)
         let ambiguous = questionNames.count != 1
+        let modeColumns = header.values.filter(modes.contains)
+        let repeatedMode = Set(modeColumns).count != modeColumns.count
         for row in rows.dropFirst(index+1) {
             guard row.cells.values.contains(where:{ !clean($0).isEmpty }) || !row.invalid.isEmpty else {continue}
             var obj: Record = [:]
-            var reason = ambiguous ? "找到多列问题，请只保留一列。" : ""
+            var reason = ambiguous ? "找到多列问题，请只保留一列。" : repeatedMode ? "工作模式列重复，请只保留一列。" : ""
             for (i,k) in header {
                 obj[k] = row.cells[i] ?? ""
-                if row.invalid.contains(i) && (questions+answers+titles+modes).contains(k) {
+                if row.invalid.contains(i) && (questions+answers+titles+modes+intents+merchants+stores+["风险","risk"]).contains(k) {
                     reason = "内容含公式、错误值或无法读取的单元格，请粘贴为纯文本。"
                 }
             }
